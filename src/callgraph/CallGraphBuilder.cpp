@@ -27,6 +27,7 @@
 
 #include <atomic>
 #include <memory>
+#include <optional>
 
 namespace {
 
@@ -1142,13 +1143,24 @@ std::string CallGraphEdgeVisitor::enclosingNonLambdaName() const {
 
 void CallGraphEdgeVisitor::processCallableArgs(
     llvm::ArrayRef<clang::Expr *> args, const std::string &callerUsr,
-    clang::SourceLocation callSite, ExecutionContext spawnerCtx) {
-  const bool isSpawner = spawnerCtx != ExecutionContext::Synchronous;
-  const EdgeKind ptrEdgeKind =
-      isSpawner ? EdgeKind::ThreadEntry : EdgeKind::FunctionPointer;
-  const EdgeKind lambdaEdgeKind =
-      isSpawner ? EdgeKind::ThreadEntry : EdgeKind::LambdaCall;
-  const std::string siteStr = formatLocation(callSite);
+    clang::SourceLocation callSite, const clang::FunctionDecl *callee) {
+  // Most calls have no callable argument to record. Compute their shared
+  // edge metadata when the first callable argument is found.
+  std::optional<std::string> site;
+  ExecutionContext context = ExecutionContext::Synchronous;
+  auto addArgumentEdge = [&](const std::string &target, EdgeKind kind,
+                             unsigned depth) {
+    if (!site) {
+      site = formatLocation(callSite);
+      if (callee)
+        context = spawnerContextFor(callee->getQualifiedNameAsString());
+    }
+    if (context != ExecutionContext::Synchronous &&
+        kind != EdgeKind::FunctionPointerReturn)
+      kind = EdgeKind::ThreadEntry;
+    graph_.addEdge({callerUsr, target, kind, Confidence::Proven, *site,
+                    depth, context}, tuPath_);
+  };
 
   for (auto *argExpr : args) {
     if (!argExpr)
@@ -1160,8 +1172,7 @@ void CallGraphEdgeVisitor::processCallableArgs(
     if (auto *le = asLambdaExpr(argExpr)) {
       Ident lambda = lambdaIdent(lambdaQualifiedName(
           sm_, le->getBeginLoc(), enclosingNonLambdaName()));
-      graph_.addEdge({callerUsr, lambda.usr, lambdaEdgeKind,
-                      Confidence::Proven, siteStr, 1, spawnerCtx}, tuPath_);
+      addArgumentEdge(lambda.usr, EdgeKind::LambdaCall, 1);
       continue;
     }
 
@@ -1174,9 +1185,8 @@ void CallGraphEdgeVisitor::processCallableArgs(
     if (auto *dre = llvm::dyn_cast<clang::DeclRefExpr>(arg)) {
       if (auto *funcDecl =
               llvm::dyn_cast<clang::FunctionDecl>(dre->getDecl())) {
-        graph_.addEdge({callerUsr, identForCallee(funcDecl).usr,
-                        ptrEdgeKind, Confidence::Proven, siteStr, 1,
-                        spawnerCtx}, tuPath_);
+        addArgumentEdge(identForCallee(funcDecl).usr, EdgeKind::FunctionPointer,
+                        1);
         handledRefs_.insert(dre);
       } else if (auto *varDecl =
                      llvm::dyn_cast<clang::VarDecl>(dre->getDecl())) {
@@ -1184,18 +1194,15 @@ void CallGraphEdgeVisitor::processCallableArgs(
         if (fnIt != varCallSources_.end()) {
           // Deferred: the stored callee is the function that produced the
           // pointer; CallGraph::calleesOf joins it through functionReturns_
-          // at query time and synthesizes the ptrEdgeKind edges (empty
+          // at query time and synthesizes the resolved edges (empty
           // joins synthesize nothing). This keeps edge building free of
           // cross-TU reads so all phases share one parse.
-          graph_.addEdge({callerUsr, fnIt->second,
-                          EdgeKind::FunctionPointerReturn, Confidence::Proven,
-                          siteStr, 2, spawnerCtx}, tuPath_);
+          addArgumentEdge(fnIt->second, EdgeKind::FunctionPointerReturn, 2);
           handledRefs_.insert(dre);
         }
         auto lamIt = varLambdaSources_.find(varDecl);
         if (lamIt != varLambdaSources_.end()) {
-          graph_.addEdge({callerUsr, lamIt->second, lambdaEdgeKind,
-                          Confidence::Proven, siteStr, 1, spawnerCtx}, tuPath_);
+          addArgumentEdge(lamIt->second, EdgeKind::LambdaCall, 1);
           handledRefs_.insert(dre);
         }
       }
@@ -1245,16 +1252,10 @@ bool CallGraphEdgeVisitor::VisitCallExpr(clang::CallExpr *expr) {
     }
   }
 
-  // Spawner? (std::async, std::invoke, std::bind, etc. — CallExpr forms.)
-  ExecutionContext spawnerCtx = ExecutionContext::Synchronous;
-  if (auto *direct = expr->getDirectCallee()) {
-    spawnerCtx = spawnerContextFor(direct->getQualifiedNameAsString());
-  }
-
   // Process arguments directly via ArrayRef (zero heap allocation per call).
   processCallableArgs(
       llvm::ArrayRef<clang::Expr *>(expr->getArgs(), expr->getNumArgs()),
-      caller.usr, callBeginLoc(expr), spawnerCtx);
+      caller.usr, callBeginLoc(expr), directCallee);
 
   auto *callee = expr->getDirectCallee();
   if (!callee)
@@ -1353,7 +1354,7 @@ bool CallGraphEdgeVisitor::VisitCXXConstructExpr(
   if (spawnerCtx != ExecutionContext::Synchronous) {
     processCallableArgs(
         llvm::ArrayRef<clang::Expr *>(expr->getArgs(), expr->getNumArgs()),
-        caller.usr, site, spawnerCtx);
+        caller.usr, site, ctor);
   }
 
   // Add constructor edge.

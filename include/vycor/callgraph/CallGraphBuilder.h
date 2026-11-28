@@ -235,13 +235,12 @@ private:
   // Shared argument scan for both CallExpr and CXXConstructExpr spawners.
   // Emits edges from `callerUsr` for every argument that resolves to a
   // callable (FunctionDecl, LambdaExpr, or a local var tracked in
-  // varCallSources_ / varLambdaSources_). If `spawnerCtx` is Synchronous,
-  // emits FunctionPointer edges; otherwise emits ThreadEntry edges with the
-  // given context.
+  // varCallSources_ / varLambdaSources_). For a known spawner, callable
+  // arguments run in the spawner's execution context.
   void processCallableArgs(llvm::ArrayRef<clang::Expr *> args,
                            const std::string &callerUsr,
                            clang::SourceLocation callSite,
-                           ExecutionContext spawnerCtx);
+                           const clang::FunctionDecl *callee);
 
   // Resolve the enclosing non-lambda function's qualified name (for synthetic
   // lambda naming).
