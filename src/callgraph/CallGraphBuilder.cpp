@@ -232,8 +232,9 @@ static ExecutionContext spawnerContextFor(llvm::StringRef qualifiedName) {
 
 CallGraphIndexerVisitor::CallGraphIndexerVisitor(CallGraph &graph,
                                                  clang::SourceManager &sm,
-                                                 const std::string &tuPath)
-    : graph_(graph), sm_(sm), tuPath_(tuPath) {}
+                                                 const std::string &tuPath,
+                                                 std::shared_ptr<UsrCache> usrs)
+    : graph_(graph), sm_(sm), tuPath_(tuPath), usrs_(std::move(usrs)) {}
 
 std::string CallGraphIndexerVisitor::getFilePath(
     clang::SourceLocation loc) const {
@@ -266,7 +267,7 @@ Ident CallGraphIndexerVisitor::getCurrentFunction() const {
           sm_, md->getParent()->getBeginLoc(), enclosing));
     }
   }
-  return usrs_.identFor(top);
+  return usrs_->identFor(top);
 }
 
 bool CallGraphIndexerVisitor::TraverseFunctionDecl(
@@ -321,7 +322,7 @@ bool CallGraphIndexerVisitor::VisitFunctionDecl(clang::FunctionDecl *decl) {
   if (decl->getPreviousDecl())
     return true;
 
-  const Ident &id = usrs_.identFor(decl);
+  const Ident &id = usrs_->identFor(decl);
   CallGraphNode node;
   node.usr = id.usr;
   node.qualifiedName = id.display;
@@ -388,9 +389,9 @@ void CallGraphIndexerVisitor::recordClass(const clang::CXXRecordDecl *decl) {
     if (!method->isVirtual() || method->isImplicit())
       continue;
 
-    std::string methodUsr = usrs_.identFor(method).usr;
+    std::string methodUsr = usrs_->identFor(method).usr;
     for (auto *overridden : method->overridden_methods()) {
-      graph_.addMethodOverride(usrs_.identFor(overridden).usr,
+      graph_.addMethodOverride(usrs_->identFor(overridden).usr,
                                methodUsr, tuPath_);
     }
   }
@@ -425,7 +426,7 @@ void CallGraphIndexerVisitor::computeEffectiveImpls(
         if (methodId)
           handledMethodNames.insert(methodId);
         // Class stays display-keyed; the impl method is usr-keyed.
-        graph_.addEffectiveImpl(className, usrs_.identFor(method).usr,
+        graph_.addEffectiveImpl(className, usrs_->identFor(method).usr,
                                 tuPath_);
       }
     }
@@ -497,7 +498,7 @@ bool CallGraphIndexerVisitor::VisitReturnStmt(clang::ReturnStmt *stmt) {
       Ident enclosing = getCurrentFunction();
       if (!enclosing.usr.empty()) {
         graph_.addFunctionReturn(enclosing.usr,
-                                 usrs_.identFor(funcDecl).usr, tuPath_);
+                                 usrs_->identFor(funcDecl).usr, tuPath_);
       }
     }
   }
@@ -511,8 +512,9 @@ bool CallGraphIndexerVisitor::VisitReturnStmt(clang::ReturnStmt *stmt) {
 
 CallGraphEdgeVisitor::CallGraphEdgeVisitor(CallGraph &graph,
                                            clang::SourceManager &sm,
-                                           const std::string &tuPath)
-    : graph_(graph), sm_(sm), tuPath_(tuPath) {}
+                                           const std::string &tuPath,
+                                           std::shared_ptr<UsrCache> usrs)
+    : graph_(graph), sm_(sm), tuPath_(tuPath), usrs_(std::move(usrs)) {}
 
 std::string CallGraphEdgeVisitor::getFilePath(
     clang::SourceLocation loc) const {
@@ -544,7 +546,7 @@ Ident CallGraphEdgeVisitor::getCurrentFunction() const {
           sm_, md->getParent()->getBeginLoc(), enclosing));
     }
   }
-  return usrs_.identFor(top);
+  return usrs_->identFor(top);
 }
 
 Ident CallGraphEdgeVisitor::identForCallee(const clang::FunctionDecl *decl) {
@@ -555,7 +557,7 @@ Ident CallGraphEdgeVisitor::identForCallee(const clang::FunctionDecl *decl) {
     scheduleBody(decl);
     return lambdaIdentOf(llvm::cast<clang::CXXMethodDecl>(decl)->getParent());
   }
-  Ident id = usrs_.identFor(decl);
+  Ident id = usrs_->identFor(decl);
   // The indexer never visits implicit members, and RecursiveASTVisitor
   // does not walk template specializations (implicit instantiations or
   // explicit specializations reached only through the template's
@@ -726,7 +728,7 @@ void CallGraphEdgeVisitor::readBody(const clang::FunctionDecl *decl) {
                   outer ? outer->getQualifiedNameAsString() : std::string());
   } else {
     funcStack_.push_back(fn);
-    const Ident &id = usrs_.identFor(fn);
+    const Ident &id = usrs_->identFor(fn);
     CallGraphNode node = calleeNode(fn, id);
     if (node.usr.empty()) {
       node.usr = id.usr;

@@ -29,6 +29,7 @@
 #include "llvm/ADT/StringMap.h"
 
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -90,7 +91,9 @@ public:
   // `lockCfg` adds lock guard types (--lock-type); null: the built-ins.
   ReferenceVisitor(ReferenceIndex &index, clang::SourceManager &sm,
                    const std::string &tuPath,
-                   const LockTypeConfig *lockCfg = nullptr);
+                   const LockTypeConfig *lockCfg = nullptr,
+                   std::shared_ptr<UsrCache> usrs =
+                       std::make_shared<UsrCache>());
 
   // Traverse the TU and register its facts with the index under tuPath.
   void run(clang::ASTContext &ctx);
@@ -399,7 +402,7 @@ private:
   clang::SourceManager &sm_;
   clang::ASTContext *ctx_ = nullptr;
   std::string tuPath_;
-  UsrCache usrs_;
+  std::shared_ptr<UsrCache> usrs_;
   Mode mode_ = Mode::AsWritten;
 
   std::vector<Frame> frames_;

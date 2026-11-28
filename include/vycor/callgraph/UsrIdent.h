@@ -46,10 +46,8 @@ inline Ident throwCalleeIdent(bool rethrow) {
                  : Ident{"c:@F@__cxa_throw", "__cxa_throw"};
 }
 
-// Per-visitor (per-TU) memo for (usr, display) generation. USR generation
-// allocates and the visitors resolve the same decls repeatedly, so the pair
-// is computed once per Decl* per visitor instance. Uses std::unordered_map
-// so returned `const Ident &` references remain valid across rehashes.
+// Memoize declaration identities for one AST. The sequential visitors of a
+// combined bake share this cache. References survive unordered_map rehashes.
 class UsrCache {
 public:
   const Ident &identFor(const clang::NamedDecl *decl) {

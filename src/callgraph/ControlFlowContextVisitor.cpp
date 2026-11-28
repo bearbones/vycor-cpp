@@ -234,8 +234,11 @@ class ControlFlowContextVisitor
 public:
   ControlFlowContextVisitor(ControlFlowIndex &index, const CallGraph &graph,
                             clang::SourceManager &sm,
-                            const std::string &tuPath = "")
-      : index_(index), graph_(graph), sm_(sm), tuPath_(tuPath) {}
+                            const std::string &tuPath = "",
+                            std::shared_ptr<UsrCache> usrs =
+                                std::make_shared<UsrCache>())
+      : index_(index), graph_(graph), sm_(sm), tuPath_(tuPath),
+        usrs_(std::move(usrs)) {}
 
   void setASTContext(clang::ASTContext *ctx) { ctx_ = ctx; }
   void setCollapseFilter(const CollapseFilter *filter) { collapse_ = filter; }
@@ -515,7 +518,7 @@ public:
 
     Ident calleeId;
     if (auto *callee = expr->getDirectCallee()) {
-      calleeId = usrs_.identFor(callee);
+      calleeId = usrs_->identFor(callee);
       // Skip internal edges within collapsed paths.
       if (!funcStack_.empty() &&
           isCollapsedEdge(funcStack_.back()->getLocation(),
@@ -572,7 +575,7 @@ public:
         isCollapsedEdge(funcStack_.back()->getLocation(), ctor->getLocation()))
       return true;
 
-    CallSiteContext ctx = buildContext(caller, usrs_.identFor(ctor),
+    CallSiteContext ctx = buildContext(caller, usrs_->identFor(ctor),
                                        expr->getBeginLoc());
     index_.addCallSiteContext(std::move(ctx));
     return true;
@@ -617,7 +620,7 @@ private:
     if (!funcStack_.empty() &&
         isCollapsedEdge(funcStack_.back()->getLocation(), fn->getLocation()))
       return;
-    index_.addCallSiteContext(buildContext(caller, usrs_.identFor(fn), loc));
+    index_.addCallSiteContext(buildContext(caller, usrs_->identFor(fn), loc));
   }
 
   ControlFlowIndex &index_;
@@ -658,8 +661,7 @@ private:
 
   bool insideCatchBlock_ = false;
 
-  // Per-TU (usr, display) memo; getCurrentFunction is const but memoizes.
-  mutable UsrCache usrs_;
+  std::shared_ptr<UsrCache> usrs_;
 
   Ident getCurrentFunction() const {
     if (funcStack_.empty())
@@ -688,7 +690,7 @@ private:
         return id;
       }
     }
-    return usrs_.identFor(top);
+    return usrs_->identFor(top);
   }
 
   std::string formatLocation(clang::SourceLocation loc) const {
@@ -835,12 +837,12 @@ private:
     objExpr = objExpr->IgnoreParenImpCasts();
     if (auto *me = llvm::dyn_cast<clang::MemberExpr>(objExpr)) {
       if (auto *field = llvm::dyn_cast<clang::FieldDecl>(me->getMemberDecl()))
-        return usrs_.identFor(field);
+        return usrs_->identFor(field);
       return std::nullopt;
     }
     if (auto *dre = llvm::dyn_cast<clang::DeclRefExpr>(objExpr)) {
       if (auto *var = llvm::dyn_cast<clang::VarDecl>(dre->getDecl()))
-        return usrs_.identFor(var);
+        return usrs_->identFor(var);
     }
     return std::nullopt;
   }
@@ -1227,9 +1229,9 @@ public:
                              ReferenceIndex *references,
                              const std::string &tuPath,
                              DependencySink *depSink)
-      : indexerVisitor_(graph, sm, tuPath),
-        edgeVisitor_(graph, sm, tuPath),
-        cfVisitor_(index, graph, sm, tuPath), sm_(sm), tuPath_(tuPath),
+      : indexerVisitor_(graph, sm, tuPath, usrs_),
+        edgeVisitor_(graph, sm, tuPath, usrs_),
+        cfVisitor_(index, graph, sm, tuPath, usrs_), sm_(sm), tuPath_(tuPath),
         references_(references), lockCfg_(lockCfg), depSink_(depSink) {
     edgeVisitor_.setCollapseFilter(collapse);
     cfVisitor_.setCollapseFilter(collapse);
@@ -1246,7 +1248,7 @@ public:
     cfVisitor_.TraverseDecl(ctx.getTranslationUnitDecl());
     // Fourth traversal of the same AST: symbol reference facts.
     if (references_)
-      ReferenceVisitor(*references_, sm_, tuPath_, lockCfg_).run(ctx);
+      ReferenceVisitor(*references_, sm_, tuPath_, lockCfg_, usrs_).run(ctx);
     if (depSink_ && depSink_->deps) {
       auto opened = openedFiles(sm_, tuPath_);
       std::lock_guard<std::mutex> lock(depSink_->mutex);
@@ -1261,6 +1263,7 @@ public:
   }
 
 private:
+  std::shared_ptr<UsrCache> usrs_ = std::make_shared<UsrCache>();
   CallGraphIndexerVisitor indexerVisitor_;
   CallGraphEdgeVisitor edgeVisitor_;
   ControlFlowContextVisitor cfVisitor_;
