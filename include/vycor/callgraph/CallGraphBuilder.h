@@ -67,7 +67,8 @@ private:
   std::string getFilePath(clang::SourceLocation loc) const;
   std::string formatLocation(clang::SourceLocation loc) const;
   Ident getCurrentFunction() const;
-  void computeEffectiveImpls(const clang::CXXRecordDecl *cls);
+  void computeEffectiveImpls(const clang::CXXRecordDecl *cls,
+                             const std::string &className);
   void recordClass(const clang::CXXRecordDecl *decl);
 };
 

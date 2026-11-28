@@ -375,6 +375,13 @@ bool CallGraphIndexerVisitor::VisitClassTemplateDecl(
 }
 
 void CallGraphIndexerVisitor::recordClass(const clang::CXXRecordDecl *decl) {
+  const bool hasBases = decl->getNumBases() != 0;
+  // Dependent bases can supply virtual methods at instantiation.
+  const bool mayHaveVirtualMethods =
+      decl->isPolymorphic() || (hasBases && decl->isDependentContext()) ||
+      decl->isInvalidDecl();
+  if (!hasBases && !mayHaveVirtualMethods)
+    return;
   std::string className = decl->getQualifiedNameAsString();
 
   // Record base class relationships.
@@ -383,6 +390,9 @@ void CallGraphIndexerVisitor::recordClass(const clang::CXXRecordDecl *decl) {
     if (baseType)
       graph_.addDerivedClass(baseType->getQualifiedNameAsString(), className, tuPath_);
   }
+
+  if (!mayHaveVirtualMethods)
+    return;
 
   // Record virtual method overrides (methods overload: usr-keyed).
   for (auto *method : decl->methods()) {
@@ -398,12 +408,11 @@ void CallGraphIndexerVisitor::recordClass(const clang::CXXRecordDecl *decl) {
 
   // Compute effective implementations for concrete classes.
   if (!decl->isAbstract())
-    computeEffectiveImpls(decl);
+    computeEffectiveImpls(decl, className);
 }
 
 void CallGraphIndexerVisitor::computeEffectiveImpls(
-    const clang::CXXRecordDecl *cls) {
-  std::string className = cls->getQualifiedNameAsString();
+    const clang::CXXRecordDecl *cls, const std::string &className) {
   llvm::SmallDenseSet<const clang::IdentifierInfo *, 16> handledMethodNames;
 
   // Walk from most-derived (cls) upward through bases.
