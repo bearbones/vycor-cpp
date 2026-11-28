@@ -89,8 +89,7 @@ void CallGraph::reserveNodes(size_t n) {
   std::lock_guard<std::mutex> lock(mutex_);
   nodes_.reserve(n);
   nodeContributors_.reserve(n);
-  outEdges_.reserve(n);
-  inEdges_.reserve(n);
+  byName_.reserve(n);
 }
 
 void CallGraph::reserveEdges(size_t n) {
@@ -197,7 +196,7 @@ CallGraph::resolveUsrIds(const std::string &name) const {
     return {*id};
   auto it = byName_.find(*id);
   if (it != byName_.end() && !it->second.empty())
-    return it->second;
+    return {it->second.begin(), it->second.end()};
   // Unregistered endpoint (edge without a node): usr and display coincide.
   return {*id};
 }
@@ -969,8 +968,8 @@ void CallGraph::compact() {
   }
   std::deque<StoredEdge> newEdges;
   std::unordered_map<EdgeKey, size_t, EdgeKeyHash> newIndex;
-  std::unordered_map<SId, std::vector<size_t>> newOut;
-  std::unordered_map<SId, std::vector<size_t>> newIn;
+  EdgeLists newOut;
+  EdgeLists newIn;
 
   // Old index -> new index, for remapping TU provenance.
   std::unordered_map<size_t, size_t> remap;

@@ -996,8 +996,6 @@ std::optional<SnapshotData> SnapshotIO::load(const std::string &path,
       g.nodes_.reserve(nodeCount);
       if (mutableLoad)
         g.nodeContributors_.reserve(nodeCount);
-      g.outEdges_.reserve(nodeCount);
-      g.inEdges_.reserve(nodeCount);
       for (uint32_t i = 0; r.ok && i < nodeCount; ++i) {
         SId nameId = gid(r.u32());
         SId displayId = gid(r.u32());
@@ -1035,6 +1033,8 @@ std::optional<SnapshotData> SnapshotIO::load(const std::string &path,
       // rebuilding edgeIndex_/outEdges_/inEdges_/tuEdges_ as we go. Saved
       // edges are all live, so refs == 0 marks a corrupt record.
       uint32_t edgeCount = r.count();
+      g.outEdges_.reserve(std::min(nodeCount, edgeCount));
+      g.inEdges_.reserve(std::min(nodeCount, edgeCount));
       if (mutableLoad)
         g.edgeIndex_.reserve(edgeCount);
       for (uint32_t i = 0; r.ok && i < edgeCount; ++i) {
@@ -1250,9 +1250,8 @@ std::optional<SnapshotData> SnapshotIO::load(const std::string &path,
         mark("cf_contexts");
       }
       uint32_t ctxCount = mutableLoad ? r.count() : 0;
-      // Same pre-sizing reserveContexts does (it locks mutex_, held here).
-      cf.byCallee_.reserve(ctxCount);
-      cf.byCaller_.reserve(ctxCount);
+      // A spelling often identifies one context. Many sites share a caller
+      // or callee, so size those tables by the names encountered.
       cf.bySite_.reserve(ctxCount);
       for (uint32_t i = 0; r.ok && i < ctxCount; ++i) {
         SId caller = cid(r.u32());
