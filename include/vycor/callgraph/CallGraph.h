@@ -333,6 +333,7 @@ private:
   // Producers hand in raw bytes, which are stored as index text
   // (callgraph/Utf8.h); lookups take index text, or convert raw bytes.
   SId internRaw(const std::string &s);
+  SId contributorId(const std::string &tuPath);
   std::optional<SId> findText(const std::string &s) const;
 
   // Compact interned edge record. Public queries materialize CallGraphEdge
@@ -404,6 +405,10 @@ private:
 
   mutable std::mutex mutex_;
   StringInterner interner_;
+  // Consecutive registrations from one TU share the same provenance id.
+  // Keep the raw path so distinct byte sequences retain their index escaping.
+  std::string lastContributorPath_;
+  SId lastContributorId_ = 0;
   // Keyed by usr id (F8); qualifiedName is display-only.
   std::unordered_map<SId, CallGraphNode> nodes_;
   // Disambiguation index: display-name id -> usr ids of registered nodes

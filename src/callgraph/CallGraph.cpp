@@ -54,6 +54,7 @@ CallGraph::CallGraph(CallGraph &&other) noexcept {
   tuNodes_ = std::move(other.tuNodes_);
   liveEdgeCount_ = other.liveEdgeCount_;
   readOnly_ = other.readOnly_;
+  other.lastContributorPath_.clear();
   other.liveEdgeCount_ = 0;
   other.readOnly_ = false;
 }
@@ -63,6 +64,7 @@ CallGraph &CallGraph::operator=(CallGraph &&other) noexcept {
     return *this;
   std::scoped_lock lock(mutex_, other.mutex_);
   interner_ = std::move(other.interner_);
+  lastContributorPath_.clear();
   nodes_ = std::move(other.nodes_);
   byName_ = std::move(other.byName_);
   edges_ = std::move(other.edges_);
@@ -80,6 +82,7 @@ CallGraph &CallGraph::operator=(CallGraph &&other) noexcept {
   tuNodes_ = std::move(other.tuNodes_);
   liveEdgeCount_ = other.liveEdgeCount_;
   readOnly_ = other.readOnly_;
+  other.lastContributorPath_.clear();
   other.liveEdgeCount_ = 0;
   other.readOnly_ = false;
   return *this;
@@ -155,7 +158,7 @@ void CallGraph::addNode(CallGraphNode node, const std::string &tuPath) {
       it->second.enclosingClass = std::move(node.enclosingClass);
   }
   if (!tuPath.empty()) {
-    SId tuId = internRaw(tuPath);
+    SId tuId = contributorId(tuPath);
     if (nodeContributors_[nameId].insert(tuId).second)
       tuNodes_[tuId].push_back(nameId);
   }
@@ -180,6 +183,16 @@ const CallGraphNode *CallGraph::findNodeById(SId usrId) const {
 CallGraph::SId CallGraph::internRaw(const std::string &s) {
   return needsIndexEscape(s) ? interner_.intern(toIndexText(s))
                              : interner_.intern(s);
+}
+
+CallGraph::SId CallGraph::contributorId(const std::string &tuPath) {
+  // Caller holds mutex_ and only passes a nonempty path.
+  if (tuPath != lastContributorPath_) {
+    const SId id = internRaw(tuPath);
+    lastContributorPath_ = tuPath;
+    lastContributorId_ = id;
+  }
+  return lastContributorId_;
 }
 
 std::optional<CallGraph::SId> CallGraph::findText(const std::string &s) const {
@@ -257,7 +270,7 @@ void CallGraph::addEdge(CallGraphEdge edge, const std::string &tuPath) {
     ++liveEdgeCount_;
   }
   if (!tuPath.empty()) {
-    SId tuId = internRaw(tuPath);
+    SId tuId = contributorId(tuPath);
     tuEdges_[tuId].push_back(idx);
   }
 }

@@ -116,6 +116,28 @@ TEST_CASE("CallGraph, ControlFlowIndex, and ChannelIndex move invariants",
     CHECK(dst.edgeCount() == 1);
   }
 
+  SECTION("TU provenance survives moves and reuse of both graphs") {
+    const std::string tu = std::string("h") + static_cast<char>(0xff) + ".cpp";
+    CallGraph src;
+    src.addNode({"original"}, tu);
+    CallGraph moved(std::move(src));
+    src.addNode({"fresh"}, tu);
+    src.removeTU(tu);
+    CHECK(src.nodeCount() == 0);
+    CHECK(moved.nodeCount() == 1);
+
+    CallGraph dst;
+    dst.addNode({"before"}, "other.cpp");
+    dst = std::move(moved);
+    dst.addNode({"after"}, "other.cpp");
+    dst.removeTU("other.cpp");
+    CHECK(dst.findNode("original") != nullptr);
+    CHECK(dst.findNode("after") == nullptr);
+    moved.addNode({"again"}, tu);
+    moved.removeTU(tu);
+    CHECK(moved.nodeCount() == 0);
+  }
+
   SECTION("ControlFlowIndex moved-from instance stays valid for new inserts") {
     ControlFlowIndex cf;
     CallSiteContext ctx;
