@@ -109,23 +109,36 @@ public:
                           std::vector<std::string> entryPoints,
                           LockTypeConfig lockCfg,
                           ChannelTypeConfig channelCfg, bool noWait,
-                          bool durable, bool verbose)
+                          bool durable, bool verbose, bool disableFree)
       : tuPath_(std::move(tuPath)), outputPath_(std::move(outputPath)),
         emitShardPath_(std::move(emitShardPath)),
         emitMgscPath_(std::move(emitMgscPath)),
         collapsePaths_(std::move(collapsePaths)),
         entryPoints_(std::move(entryPoints)), lockCfg_(std::move(lockCfg)),
         channelCfg_(std::move(channelCfg)), noWait_(noWait), durable_(durable),
-        verbose_(verbose),
+        verbose_(verbose), disableFree_(disableFree),
         bakeStartNs_(static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::system_clock::now().time_since_epoch())
                 .count())) {}
 
   void HandleTranslationUnit(clang::ASTContext &ctx) override {
-    BakedIndexes baked =
-        bakeParsedTU(ctx, tuPath_, collapsePaths_, lockCfg_, channelCfg_);
+    auto bake = [&] {
+      return bakeParsedTU(ctx, tuPath_, collapsePaths_, lockCfg_, channelCfg_);
+    };
+    if (disableFree_) {
+      // Clang retains this AST for the rest of a one-shot compile. An
+      // embedding that releases the AST also runs the index destructor.
+      auto *baked = new (ctx, alignof(BakedIndexes)) BakedIndexes(bake());
+      ctx.addDestruction(baked);
+      saveIndexes(*baked);
+    } else {
+      saveIndexes(bake());
+    }
+  }
 
+private:
+  void saveIndexes(const BakedIndexes &baked) {
     SnapshotMeta meta;
     meta.collapsePaths = collapsePaths_;
     meta.lockAllowlist = lockCfg_.userAllowlist;
@@ -192,7 +205,6 @@ public:
     saveOneTarget(emitMgscPath_, /*forceShard=*/false, /*forceMgsc=*/true);
   }
 
-private:
   std::string tuPath_;
   std::string outputPath_;
   std::string emitShardPath_;
@@ -204,6 +216,7 @@ private:
   bool noWait_;
   bool durable_;
   bool verbose_;
+  bool disableFree_;
   uint64_t bakeStartNs_;
 };
 
@@ -353,7 +366,7 @@ public:
         std::move(tuPath), std::move(outPath), opts_.emitShardPath,
         opts_.emitMgscPath, std::move(collapsePaths), opts_.entryPoints,
         std::move(lockCfg), std::move(channelCfg), opts_.noWait, opts_.durable,
-        opts_.verbose);
+        opts_.verbose, static_cast<bool>(ci.getFrontendOpts().DisableFree));
   }
 
 private:
