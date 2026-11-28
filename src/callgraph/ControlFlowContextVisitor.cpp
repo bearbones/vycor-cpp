@@ -506,11 +506,11 @@ public:
   // -- Visit call sites and snapshot context -------------------------------
 
   bool VisitCallExpr(clang::CallExpr *expr) {
+    const clang::SourceLocation loc = callBeginLoc(expr);
+    if (funcStack_.empty() || !isInUserCode(loc))
+      return true;
     Ident caller = getCurrentFunction();
     if (caller.display.empty())
-      return true;
-
-    if (!isInUserCode(callBeginLoc(expr)))
       return true;
 
     if (auto *memberCall = llvm::dyn_cast<clang::CXXMemberCallExpr>(expr))
@@ -518,12 +518,11 @@ public:
 
     Ident calleeId;
     if (auto *callee = expr->getDirectCallee()) {
-      calleeId = usrs_->identFor(callee);
       // Skip internal edges within collapsed paths.
-      if (!funcStack_.empty() &&
-          isCollapsedEdge(funcStack_.back()->getLocation(),
+      if (isCollapsedEdge(funcStack_.back()->getLocation(),
                           callee->getLocation()))
         return true;
+      calleeId = usrs_->identFor(callee);
     } else {
       // Indirect call — record with placeholder name (synth identity: no
       // decl backs it).
@@ -539,7 +538,7 @@ public:
       if (expr->getNumArgs() > 0) {
         GuardEntry guard;
         guard.conditionText = getSourceText(expr->getArg(0));
-        guard.location = formatLocation(callBeginLoc(expr));
+        guard.location = formatLocation(loc);
         guard.inTrueBranch = true;
         guard.isAssertion = true;
         // Assertions don't create a scope — they guard everything after
@@ -552,31 +551,24 @@ public:
       return true;
     }
 
-    CallSiteContext ctx = buildContext(caller, calleeId,
-                                       callBeginLoc(expr));
+    CallSiteContext ctx = buildContext(caller, calleeId, loc);
     index_.addCallSiteContext(std::move(ctx));
     return true;
   }
 
   bool VisitCXXConstructExpr(clang::CXXConstructExpr *expr) {
+    auto *ctor = expr->getConstructor();
+    if (funcStack_.empty() || !ctor || ctor->isImplicit())
+      return true;
+    const clang::SourceLocation loc = expr->getBeginLoc();
+    if (!isInUserCode(loc) ||
+        isCollapsedEdge(funcStack_.back()->getLocation(), ctor->getLocation()))
+      return true;
     Ident caller = getCurrentFunction();
     if (caller.display.empty())
       return true;
 
-    if (!isInUserCode(expr->getBeginLoc()))
-      return true;
-
-    auto *ctor = expr->getConstructor();
-    if (!ctor || ctor->isImplicit())
-      return true;
-
-    // Skip internal edges within collapsed paths.
-    if (!funcStack_.empty() &&
-        isCollapsedEdge(funcStack_.back()->getLocation(), ctor->getLocation()))
-      return true;
-
-    CallSiteContext ctx = buildContext(caller, usrs_->identFor(ctor),
-                                       expr->getBeginLoc());
+    CallSiteContext ctx = buildContext(caller, usrs_->identFor(ctor), loc);
     index_.addCallSiteContext(std::move(ctx));
     return true;
   }
@@ -598,8 +590,10 @@ public:
   // under the same conditions: a path that ends at the throw has the try
   // scopes around the expression.
   bool VisitCXXThrowExpr(clang::CXXThrowExpr *expr) {
+    if (funcStack_.empty() || !isInUserCode(expr->getThrowLoc()))
+      return true;
     Ident caller = getCurrentFunction();
-    if (caller.display.empty() || !isInUserCode(expr->getThrowLoc()))
+    if (caller.display.empty())
       return true;
     index_.addCallSiteContext(
         buildContext(caller, throwCalleeIdent(expr->getSubExpr() == nullptr),
@@ -612,13 +606,11 @@ private:
                             clang::SourceLocation loc) {
     if (!fn)
       return; // unresolved: the type or the operand is dependent
+    if (funcStack_.empty() || !isInUserCode(loc) ||
+        isCollapsedEdge(funcStack_.back()->getLocation(), fn->getLocation()))
+      return;
     Ident caller = getCurrentFunction();
     if (caller.display.empty())
-      return;
-    if (!isInUserCode(loc))
-      return;
-    if (!funcStack_.empty() &&
-        isCollapsedEdge(funcStack_.back()->getLocation(), fn->getLocation()))
       return;
     index_.addCallSiteContext(buildContext(caller, usrs_->identFor(fn), loc));
   }
