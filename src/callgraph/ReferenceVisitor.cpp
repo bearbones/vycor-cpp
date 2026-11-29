@@ -3383,7 +3383,7 @@ void ReferenceVisitor::spliceTransparent(
     }
   }
 
-  llvm::DenseMap<uint64_t, RefAcc> spliced;
+  RefMap spliced;
   // Uses folded into a reference the code as written holds: (key, facts).
   std::vector<std::pair<uint64_t, RefAcc>> intoWritten;
   size_t kept = 0;

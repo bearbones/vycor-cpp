@@ -198,6 +198,21 @@ private:
     uint8_t flags = 0;     // RefFlag bits
   };
 
+#if VYCOR_LLVM_AT_LEAST(20)
+  using RefKeyInfo = llvm::DenseMapInfo<uint64_t>;
+#else
+  // A referrer's slot occupies the high 29 bits of a reference key. LLVM 18's
+  // integer hash discards those bits, so every caller of one target and role
+  // starts at the same bucket. Mix both halves as in newer LLVM versions.
+  struct RefKeyInfo : llvm::DenseMapInfo<uint64_t> {
+    static unsigned getHashValue(uint64_t key) noexcept {
+      const uint64_t mixed = key * UINT64_C(0xbf58476d1ce4e5b9);
+      return static_cast<unsigned>(mixed ^ (mixed >> 31));
+    }
+  };
+#endif
+  using RefMap = llvm::DenseMap<uint64_t, RefAcc, RefKeyInfo>;
+
   // ---- lock state -----------------------------------------------------------
   // One lock held at the current point of a body: a guard's mutex (guard
   // set) or a mutex locked by hand (guard null). An inactive entry is a
@@ -418,7 +433,7 @@ private:
   llvm::DenseMap<clang::FileID, Id> fileIds_;
   Id unknownFile_ = ReferenceIndex::kNoId;
   // (referrer slot << 35) | (target slot << 3) | role.
-  llvm::DenseMap<uint64_t, RefAcc> refs_;
+  RefMap refs_;
 
   // Implicit code. Referenced decl -> functionTarget().
   llvm::DenseMap<const clang::Decl *, uint32_t> funcSlot_;
@@ -428,8 +443,8 @@ private:
   std::vector<Work> work_;
   uint32_t transparentCount_ = 0;
   // The instantiation being read, and the maximum over those read so far.
-  llvm::DenseMap<uint64_t, RefAcc> instAcc_;
-  llvm::DenseMap<uint64_t, RefAcc> instRefs_;
+  RefMap instAcc_;
+  RefMap instRefs_;
   const LockTypeConfig *lockCfg_;
   LockState lockState_;
   std::vector<FlowFrame> flow_; // innermost last
@@ -453,8 +468,8 @@ private:
   // Lock acquisitions, keyed like refs_ with a lockIdents_ index as the
   // target: as written, and what only instantiations hold. Occurrences
   // under a lock (the set held before) are in acqOcc_.
-  llvm::DenseMap<uint64_t, RefAcc> acqs_;
-  llvm::DenseMap<uint64_t, RefAcc> instAcqs_;
+  RefMap acqs_;
+  RefMap instAcqs_;
   llvm::DenseMap<std::pair<uint64_t, uint32_t>, LockedOcc> acqOcc_;
   // RefFlag recursion bits per lockIdents_ index, from the declared type.
   std::vector<uint8_t> lockFlags_;
