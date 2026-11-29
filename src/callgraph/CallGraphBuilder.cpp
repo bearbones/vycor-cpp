@@ -26,6 +26,9 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <atomic>
+#include <charconv>
+#include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 
@@ -89,14 +92,29 @@ static std::string getFilePathHelper(clang::SourceManager &sm,
   return "<unknown>";
 }
 
-static std::string formatLocationHelper(clang::SourceManager &sm,
-                                        clang::SourceLocation loc) {
-  auto sLoc = sm.getSpellingLoc(loc);
-  llvm::SmallString<128> buf;
-  llvm::raw_svector_ostream os(buf);
-  os << sm.getFilename(sLoc) << ':' << sm.getSpellingLineNumber(sLoc) << ':'
-     << sm.getSpellingColumnNumber(sLoc);
-  return std::string(buf.str());
+std::string formatSpellingLocation(clang::SourceManager &sm,
+                                   clang::SourceLocation loc) {
+  const auto spelling = sm.getSpellingLoc(loc);
+  if (spelling.isInvalid())
+    return ":0:0";
+
+  const auto [file, offset] = sm.getDecomposedLoc(spelling);
+  const auto entry = sm.getFileEntryRefForID(file);
+  const llvm::StringRef name = entry ? entry->getName() : llvm::StringRef();
+  constexpr auto digits = std::numeric_limits<unsigned>::digits10 + 1;
+  char suffix[2 * (1 + digits)];
+  suffix[0] = ':';
+  auto end = std::to_chars(suffix + 1, suffix + 1 + digits,
+                           sm.getLineNumber(file, offset)).ptr;
+  *end++ = ':';
+  end = std::to_chars(end, std::end(suffix),
+                      sm.getColumnNumber(file, offset)).ptr;
+  std::string result;
+  result.reserve(name.size() + (end - suffix));
+  if (!name.empty())
+    result.append(name.data(), name.size());
+  result.append(suffix, end);
+  return result;
 }
 
 // Stable synthetic name for a lambda closure: "lambda#file:line:col#enclosing".
@@ -244,7 +262,7 @@ std::string CallGraphIndexerVisitor::getFilePath(
 
 std::string CallGraphIndexerVisitor::formatLocation(
     clang::SourceLocation loc) const {
-  return formatLocationHelper(sm_, loc);
+  return formatSpellingLocation(sm_, loc);
 }
 
 Ident CallGraphIndexerVisitor::getCurrentFunction() const {
@@ -535,7 +553,7 @@ std::string CallGraphEdgeVisitor::getFilePath(
 
 std::string CallGraphEdgeVisitor::formatLocation(
     clang::SourceLocation loc) const {
-  return formatLocationHelper(sm_, loc);
+  return formatSpellingLocation(sm_, loc);
 }
 
 Ident CallGraphEdgeVisitor::getCurrentFunction() const {

@@ -160,15 +160,6 @@ namespace vycor {
 // Helpers (same pattern as CallGraphBuilder.cpp)
 // ============================================================================
 
-static std::string formatLocationHelper(clang::SourceManager &sm,
-                                        clang::SourceLocation loc) {
-  auto sLoc = sm.getSpellingLoc(loc);
-  llvm::SmallString<128> buf;
-  llvm::raw_svector_ostream os(buf);
-  os << sm.getFilename(sLoc) << ':' << sm.getSpellingLineNumber(sLoc) << ':'
-     << sm.getSpellingColumnNumber(sLoc);
-  return std::string(buf.str());
-}
 
 // Set of qualified lock type names recognized out of the box. Matched by
 // the stripped leading "::" of the record's qualified name.
@@ -672,7 +663,7 @@ private:
           break;
         }
         std::string site =
-            formatLocationHelper(sm_, md->getParent()->getBeginLoc());
+            formatSpellingLocation(sm_, md->getParent()->getBeginLoc());
         std::string parent =
             enclosing.empty() ? std::string("<tu>") : enclosing;
         std::string name = "lambda#" + site + "#" + parent;
@@ -686,7 +677,7 @@ private:
   }
 
   std::string formatLocation(clang::SourceLocation loc) const {
-    return formatLocationHelper(sm_, loc);
+    return formatSpellingLocation(sm_, loc);
   }
 
   bool isInUserCode(clang::SourceLocation loc) const {
