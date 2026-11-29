@@ -13,6 +13,7 @@
 #include "vycor/callgraph/UsrIdent.h"
 
 #include <catch2/catch_test_macros.hpp>
+#include <clang/AST/ExternalASTSource.h>
 #include <clang/Tooling/CompilationDatabase.h>
 #include <clang/Tooling/Tooling.h>
 
@@ -133,4 +134,44 @@ TEST_CASE("macro-shared call-site spellings keep distinct contexts",
   CHECK(one->callerUsr != two->callerUsr);
   // The spelling-only lookup still answers (first match, documented).
   CHECK(cf.contextAtSite(spelling).has_value());
+}
+
+TEST_CASE("class indexing loads external base declarations in traversal order",
+          "[precision][identity]") {
+  auto ast = clang::tooling::buildASTFromCode(
+      "struct Base {}; struct Derived : Base {};");
+  REQUIRE(ast);
+  auto &ctx = ast->getASTContext();
+  auto record = [&](const char *name) {
+    auto decls = ctx.getTranslationUnitDecl()->lookup(&ctx.Idents.get(name));
+    return decls.empty()
+               ? nullptr
+               : llvm::dyn_cast<clang::CXXRecordDecl>(decls.front());
+  };
+  auto *base = record("Base");
+  auto *derived = record("Derived");
+  REQUIRE(base);
+  REQUIRE(derived);
+  REQUIRE_FALSE(derived->isPolymorphic());
+
+  struct Source : clang::ExternalASTSource {
+    const clang::DeclContext *loaded = nullptr;
+    void FindExternalLexicalDecls(const clang::DeclContext *dc,
+                                  llvm::function_ref<bool(clang::Decl::Kind)>,
+                                  llvm::SmallVectorImpl<clang::Decl *> &)
+        override {
+      loaded = dc;
+    }
+  };
+  auto source = llvm::makeIntrusiveRefCnt<Source>();
+  ctx.setExternalSource(source);
+  base->setHasExternalLexicalStorage();
+
+  // Reading a base's members can deserialize template specializations from
+  // a PCH or module before traversal reaches the next class.
+  CallGraph graph;
+  CallGraphIndexerVisitor visitor(graph, ctx.getSourceManager());
+  visitor.setASTContext(&ctx);
+  REQUIRE(visitor.VisitCXXRecordDecl(derived));
+  CHECK(source->loaded == base);
 }

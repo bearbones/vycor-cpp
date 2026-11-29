@@ -377,11 +377,13 @@ bool CallGraphIndexerVisitor::VisitClassTemplateDecl(
 
 void CallGraphIndexerVisitor::recordClass(const clang::CXXRecordDecl *decl) {
   const bool hasBases = decl->getNumBases() != 0;
+  // Walking methods and bases can deserialize declarations from a PCH or
+  // module. Preserve that order: it determines the first use of graph IDs.
   // Dependent bases can supply virtual methods at instantiation.
-  const bool mayHaveVirtualMethods =
-      decl->isPolymorphic() || (hasBases && decl->isDependentContext()) ||
-      decl->isInvalidDecl();
-  if (!hasBases && !mayHaveVirtualMethods)
+  const bool needsMethodWalk =
+      !ctx_ || ctx_->getExternalSource() || decl->isPolymorphic() ||
+      (hasBases && decl->isDependentContext()) || decl->isInvalidDecl();
+  if (!hasBases && !needsMethodWalk)
     return;
   std::string className = decl->getQualifiedNameAsString();
 
@@ -392,7 +394,7 @@ void CallGraphIndexerVisitor::recordClass(const clang::CXXRecordDecl *decl) {
       graph_.addDerivedClass(baseType->getQualifiedNameAsString(), className, tuPath_);
   }
 
-  if (!mayHaveVirtualMethods)
+  if (!needsMethodWalk)
     return;
 
   // Record virtual method overrides (methods overload: usr-keyed).
