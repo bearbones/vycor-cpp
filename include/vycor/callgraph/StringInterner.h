@@ -15,6 +15,8 @@
 
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <mutex>
@@ -71,13 +73,17 @@ public:
         return it->second;
     }
     std::unique_lock lock(mutex_);
-    auto it = index_.find(s);
-    if (it != index_.end())
-      return it->second;
-    Id id = static_cast<Id>(strings_.size());
-    strings_.emplace_back(s);
-    index_.emplace(std::string_view(strings_.back()), id);
-    return id;
+    return internLocked(s);
+  }
+
+  // A graph registration interns its fields in order under one write lock.
+  template <std::size_t N>
+  std::array<Id, N> internBatch(const std::array<std::string_view, N> &strings) {
+    std::unique_lock lock(mutex_);
+    std::array<Id, N> ids;
+    for (std::size_t i = 0; i < N; ++i)
+      ids[i] = internLocked(strings[i]);
+    return ids;
   }
 
   [[nodiscard]] const std::string &resolve(Id id) const {
@@ -136,6 +142,16 @@ private:
   mutable std::shared_mutex mutex_;
   std::deque<std::string> strings_;
   std::unordered_map<std::string_view, Id> index_;
+
+  Id internLocked(std::string_view s) {
+    auto it = index_.find(s);
+    if (it != index_.end())
+      return it->second;
+    Id id = static_cast<Id>(strings_.size());
+    strings_.emplace_back(s);
+    index_.emplace(std::string_view(strings_.back()), id);
+    return id;
+  }
 
   void rebuildIndex() {
     index_.clear();

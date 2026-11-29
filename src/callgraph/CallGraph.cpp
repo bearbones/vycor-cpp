@@ -134,8 +134,8 @@ void CallGraph::addNode(CallGraphNode node, const std::string &tuPath) {
   makeIndexText(node.qualifiedName);
   makeIndexText(node.file);
   makeIndexText(node.enclosingClass);
-  SId nameId = interner_.intern(node.usr);
-  SId displayId = interner_.intern(node.qualifiedName);
+  const auto [nameId, displayId] =
+      interner_.internBatch<2>({node.usr, node.qualifiedName});
   auto it = nodes_.find(nameId);
   if (it == nodes_.end()) {
     auto &candidates = byName_[displayId];
@@ -243,10 +243,15 @@ void CallGraph::addEdge(CallGraphEdge edge, const std::string &tuPath) {
   }
   if (auto hook = g_edgeInsertHook.load(std::memory_order_relaxed))
     hook(edge);
+  makeIndexText(edge.callerName);
+  makeIndexText(edge.calleeName);
+  makeIndexText(edge.callSite);
+  const auto [caller, callee, site] =
+      interner_.internBatch<3>({edge.callerName, edge.calleeName, edge.callSite});
   StoredEdge se;
-  se.caller = internRaw(edge.callerName);
-  se.callee = internRaw(edge.calleeName);
-  se.callSite = internRaw(edge.callSite);
+  se.caller = caller;
+  se.callee = callee;
+  se.callSite = site;
   se.kind = edge.kind;
   se.confidence = edge.confidence;
   se.execContext = edge.execContext;
