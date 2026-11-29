@@ -10,11 +10,14 @@
 #include "vycor/callgraph/CallGraph.h"
 #include "vycor/callgraph/CallGraphBuilder.h"
 #include "vycor/callgraph/ControlFlowIndex.h"
+#include "vycor/callgraph/UsrIdent.h"
 
 #include <catch2/catch_test_macros.hpp>
 #include <clang/Tooling/CompilationDatabase.h>
+#include <clang/Tooling/Tooling.h>
 
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace vycor;
@@ -45,6 +48,38 @@ size_t nodesNamed(const CallGraph &g, const std::string &displayName) {
 }
 
 } // namespace
+
+TEST_CASE("cached declaration identities keep their addresses as the AST cache grows",
+          "[precision][identity]") {
+  std::string source;
+  for (unsigned i = 0; i < 512; ++i)
+    source += "void function_" + std::to_string(i) + "();\n";
+  auto ast = clang::tooling::buildASTFromCode(source);
+  REQUIRE(ast != nullptr);
+
+  UsrCache cache;
+  const clang::FunctionDecl *first = nullptr;
+  const Ident *saved = nullptr;
+  for (const auto *decl : ast->getASTContext().getTranslationUnitDecl()->decls()) {
+    if (const auto *fn = llvm::dyn_cast<clang::FunctionDecl>(decl)) {
+      const Ident &id = cache.identFor(fn);
+      if (!first) {
+        first = fn;
+        saved = &id;
+      }
+    }
+  }
+  REQUIRE(first);
+  REQUIRE(&cache.identFor(first) == saved);
+  UsrCache copy = cache;
+  CHECK(&copy.identFor(first) != saved);
+  CHECK(copy.identFor(first).usr == saved->usr);
+  copy = std::move(cache);
+  REQUIRE(&copy.identFor(first) == saved);
+  const Ident &fresh = cache.identFor(first);
+  CHECK(&fresh != saved);
+  CHECK(fresh.usr == saved->usr);
+}
 
 TEST_CASE("overloads are distinct nodes",
           "[precision][identity]") {
