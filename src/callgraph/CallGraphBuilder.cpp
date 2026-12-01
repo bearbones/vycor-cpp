@@ -388,19 +388,25 @@ bool CallGraphIndexerVisitor::VisitClassTemplateDecl(
     const clang::CXXRecordDecl *def = spec->getDefinition();
     if (def && def == spec && !def->isInvalidDecl() &&
         !def->isDependentContext())
-      recordClass(def);
+      recordClass(def, true);
   }
   return true;
 }
 
-void CallGraphIndexerVisitor::recordClass(const clang::CXXRecordDecl *decl) {
+void CallGraphIndexerVisitor::recordClass(const clang::CXXRecordDecl *decl,
+                                          bool specialization) {
   const bool hasBases = decl->getNumBases() != 0;
   // Walking methods and bases can deserialize declarations from a PCH or
   // module. Preserve that order: it determines the first use of graph IDs.
   // Dependent bases can supply virtual methods at instantiation.
+  const bool skipSpecialization =
+      specialization && decl->isFromASTFile() &&
+      PchMemberLookup::activeFor(ctx_) && !decl->isPolymorphic() &&
+      !decl->isDependentContext() && !decl->isInvalidDecl();
   const bool needsMethodWalk =
-      !ctx_ || ctx_->getExternalSource() || decl->isPolymorphic() ||
-      (hasBases && decl->isDependentContext()) || decl->isInvalidDecl();
+      !skipSpecialization &&
+      (!ctx_ || ctx_->getExternalSource() || decl->isPolymorphic() ||
+       (hasBases && decl->isDependentContext()) || decl->isInvalidDecl());
   if (!hasBases && !needsMethodWalk)
     return;
   std::string className = decl->getQualifiedNameAsString();
@@ -412,8 +418,22 @@ void CallGraphIndexerVisitor::recordClass(const clang::CXXRecordDecl *decl) {
       graph_.addDerivedClass(baseType->getQualifiedNameAsString(), className, tuPath_);
   }
 
-  if (!needsMethodWalk)
+  if (!needsMethodWalk) {
+    if (skipSpecialization && hasBases) {
+      // Resolve base types in the traversal order used by computeEffectiveImpls.
+      // A nonpolymorphic specialization contributes no virtual method targets.
+      llvm::SmallVector<const clang::CXXRecordDecl *, 8> hierarchy{decl};
+      for (size_t i = 0; i < hierarchy.size(); ++i) {
+        const auto *current = hierarchy[i];
+        for (const auto &base : current->bases()) {
+          auto *baseDecl = base.getType()->getAsCXXRecordDecl();
+          if (baseDecl && baseDecl->isThisDeclarationADefinition())
+            hierarchy.push_back(baseDecl);
+        }
+      }
+    }
     return;
+  }
 
   // Record virtual method overrides (methods overload: usr-keyed).
   for (auto *method : decl->methods()) {

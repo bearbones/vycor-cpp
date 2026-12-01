@@ -22,10 +22,13 @@
 #include "vycor/callgraph/Snapshot.h"
 #include "vycor/query/Tools.h"
 
+#include "clang/Basic/Version.h"
 #include "clang/Tooling/CompilationDatabase.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/JSON.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Program.h"
 #include "llvm/Support/raw_ostream.h"
@@ -34,6 +37,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -1428,6 +1432,81 @@ TEST_CASE("vycor_megascope_plugin emits identical per-TU .vycs shard during clan
 
   llvm::sys::fs::remove_directories(dir);
 }
+
+#if CLANG_VERSION_MAJOR >= 21
+TEST_CASE(
+    "PCH member reuse preserves a method instantiated by the current source",
+    "[megascope][plugin][pch]") {
+  const std::string clang = VYCOR_DEFAULT_CLANG;
+  const std::string plugin =
+      std::string("-fplugin=") + VYCOR_MEGASCOPE_PLUGIN_PATH;
+  llvm::SmallString<128> dir;
+  REQUIRE(!llvm::sys::fs::createUniqueDirectory("vycor-plugin-pch", dir));
+  const auto cleanup =
+      llvm::make_scope_exit([&] { llvm::sys::fs::remove_directories(dir); });
+  const std::string base = std::string(dir) + "/";
+  const std::string header = base + "api.hpp";
+  const std::string pch = base + "api.pch";
+  const std::string trainer = base + "trainer.cpp";
+  const std::string consumer = base + "consumer.cpp";
+  auto write = [](const std::string &path, llvm::StringRef contents) {
+    std::error_code error;
+    llvm::raw_fd_ostream file(path, error);
+    REQUIRE_FALSE(error);
+    file << contents;
+    file.close();
+    REQUIRE_FALSE(file.has_error());
+  };
+  write(header, R"cpp(
+inline int observe(int x) { return x + 1; }
+template<class T> struct Example {
+  int selected(T x) { return observe(x); }
+};
+static_assert(sizeof(Example<int>) > 0);
+)cpp");
+  write(trainer, "int train() { return 0; }\n");
+  write(consumer, "template int Example<int>::selected(int);\n");
+  REQUIRE(llvm::sys::ExecuteAndWait(
+              clang,
+              {clang, "-std=c++17", "-x", "c++-header", header, "-o", pch},
+              std::nullopt, {}, 30) == 0);
+
+  auto compile = [&](const std::string &source, const std::string &stem,
+                     llvm::StringRef expected) {
+    const std::string object = stem + ".o";
+    const std::string log = stem + ".log";
+    const std::optional<llvm::StringRef> redirects[] = {std::nullopt,
+                                                        std::nullopt, log};
+    REQUIRE(llvm::sys::ExecuteAndWait(clang,
+                                      {clang, "-std=c++17", "-include-pch", pch,
+                                       "-c", source, "-o", object, plugin,
+                                       "-Xclang", "-plugin-arg-vycor-megascope",
+                                       "-Xclang", "--verbose"},
+                                      std::nullopt, redirects, 30) == 0);
+    auto diagnostics = llvm::MemoryBuffer::getFile(log);
+    REQUIRE(diagnostics);
+    CHECK((*diagnostics)->getBuffer().contains(expected));
+  };
+  compile(trainer, base + "trainer", "saved PCH member table");
+  compile(consumer, base + "warm", "reused PCH member table");
+  const std::string fresh = base + "independent";
+  REQUIRE(!llvm::sys::fs::create_directory(fresh));
+  compile(consumer, fresh + "/cold", "saved PCH member table");
+
+  auto coldObject = llvm::MemoryBuffer::getFile(fresh + "/cold.o");
+  auto warmObject = llvm::MemoryBuffer::getFile(base + "warm.o");
+  REQUIRE(coldObject);
+  REQUIRE(warmObject);
+  CHECK((*coldObject)->getBuffer() == (*warmObject)->getBuffer());
+  for (const auto &path : {fresh + "/cold.vycs", base + "warm.vycs"}) {
+    auto index = SnapshotIO::load(path, nullptr, LoadMode::ReadOnly);
+    REQUIRE(index);
+    const auto calls = index->graph.calleesOf("Example<int>::selected");
+    REQUIRE(calls.size() == 1);
+    CHECK(calls.front().calleeName == "observe");
+  }
+}
+#endif
 #endif
 #endif
 

@@ -69,7 +69,8 @@ private:
   Ident getCurrentFunction() const;
   void computeEffectiveImpls(const clang::CXXRecordDecl *cls,
                              const std::string &className);
-  void recordClass(const clang::CXXRecordDecl *decl);
+  void recordClass(const clang::CXXRecordDecl *decl,
+                   bool specialization = false);
 };
 
 // Phase 2 visitor: builds call edges.
