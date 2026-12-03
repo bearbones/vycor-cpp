@@ -1442,8 +1442,12 @@ TEST_CASE(
       std::string("-fplugin=") + VYCOR_MEGASCOPE_PLUGIN_PATH;
   llvm::SmallString<128> dir;
   REQUIRE(!llvm::sys::fs::createUniqueDirectory("vycor-plugin-pch", dir));
-  const auto cleanup =
-      llvm::make_scope_exit([&] { llvm::sys::fs::remove_directories(dir); });
+  const auto removeDir = [&] { llvm::sys::fs::remove_directories(dir); };
+#if CLANG_VERSION_MAJOR >= 22
+  const llvm::scope_exit cleanup(removeDir);
+#else
+  const auto cleanup = llvm::make_scope_exit(removeDir);
+#endif
   const std::string base = std::string(dir) + "/";
   const std::string header = base + "api.hpp";
   const std::string pch = base + "api.pch";
