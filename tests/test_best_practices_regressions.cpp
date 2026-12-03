@@ -26,7 +26,9 @@
 #include "llvm/Support/JSON.h"
 
 #include <catch2/catch_test_macros.hpp>
+#include <array>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -57,6 +59,20 @@ TEST_CASE("CollapseFilter ignores empty and slash-only patterns",
   CHECK(mixed.isCollapsed("/repo/third_party/fmt/format.cc"));
   CHECK(mixed.isCollapsed("/repo/vendor/zlib/inflate.c"));
   CHECK_FALSE(mixed.isCollapsed("/repo/src/engine.cpp"));
+}
+
+TEST_CASE("StringInterner batches assign ids in registration order",
+          "[callgraph][interner]") {
+  StringInterner batched, individual;
+  REQUIRE(batched.intern("before") == individual.intern("before"));
+  const std::array<std::string_view, 5> fields{"new", "before", "new", "", ""};
+  const auto ids = batched.internBatch(fields);
+  for (std::size_t i = 0; i < fields.size(); ++i) {
+    CHECK(ids[i] == individual.intern(fields[i]));
+    CHECK(batched.resolve(ids[i]) == fields[i]);
+  }
+  CHECK(batched.size() == individual.size());
+  CHECK(batched.intern("after") == individual.intern("after"));
 }
 
 TEST_CASE("StringInterner move and self-move preserve invariants",
@@ -114,6 +130,28 @@ TEST_CASE("CallGraph, ControlFlowIndex, and ChannelIndex move invariants",
     CHECK(g.edgeCount() == 0);
     CHECK(dst.nodeCount() == 2);
     CHECK(dst.edgeCount() == 1);
+  }
+
+  SECTION("TU provenance survives moves and reuse of both graphs") {
+    const std::string tu = std::string("h") + static_cast<char>(0xff) + ".cpp";
+    CallGraph src;
+    src.addNode({"original"}, tu);
+    CallGraph moved(std::move(src));
+    src.addNode({"fresh"}, tu);
+    src.removeTU(tu);
+    CHECK(src.nodeCount() == 0);
+    CHECK(moved.nodeCount() == 1);
+
+    CallGraph dst;
+    dst.addNode({"before"}, "other.cpp");
+    dst = std::move(moved);
+    dst.addNode({"after"}, "other.cpp");
+    dst.removeTU("other.cpp");
+    CHECK(dst.findNode("original") != nullptr);
+    CHECK(dst.findNode("after") == nullptr);
+    moved.addNode({"again"}, tu);
+    moved.removeTU(tu);
+    CHECK(moved.nodeCount() == 0);
   }
 
   SECTION("ControlFlowIndex moved-from instance stays valid for new inserts") {

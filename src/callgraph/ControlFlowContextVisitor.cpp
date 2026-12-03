@@ -160,15 +160,6 @@ namespace vycor {
 // Helpers (same pattern as CallGraphBuilder.cpp)
 // ============================================================================
 
-static std::string formatLocationHelper(clang::SourceManager &sm,
-                                        clang::SourceLocation loc) {
-  auto sLoc = sm.getSpellingLoc(loc);
-  llvm::SmallString<128> buf;
-  llvm::raw_svector_ostream os(buf);
-  os << sm.getFilename(sLoc) << ':' << sm.getSpellingLineNumber(sLoc) << ':'
-     << sm.getSpellingColumnNumber(sLoc);
-  return std::string(buf.str());
-}
 
 // Set of qualified lock type names recognized out of the box. Matched by
 // the stripped leading "::" of the record's qualified name.
@@ -234,8 +225,11 @@ class ControlFlowContextVisitor
 public:
   ControlFlowContextVisitor(ControlFlowIndex &index, const CallGraph &graph,
                             clang::SourceManager &sm,
-                            const std::string &tuPath = "")
-      : index_(index), graph_(graph), sm_(sm), tuPath_(tuPath) {}
+                            const std::string &tuPath = "",
+                            std::shared_ptr<UsrCache> usrs =
+                                std::make_shared<UsrCache>())
+      : index_(index), graph_(graph), sm_(sm), tuPath_(tuPath),
+        usrs_(std::move(usrs)) {}
 
   void setASTContext(clang::ASTContext *ctx) { ctx_ = ctx; }
   void setCollapseFilter(const CollapseFilter *filter) { collapse_ = filter; }
@@ -503,11 +497,11 @@ public:
   // -- Visit call sites and snapshot context -------------------------------
 
   bool VisitCallExpr(clang::CallExpr *expr) {
+    const clang::SourceLocation loc = callBeginLoc(expr);
+    if (funcStack_.empty() || !isInUserCode(loc))
+      return true;
     Ident caller = getCurrentFunction();
     if (caller.display.empty())
-      return true;
-
-    if (!isInUserCode(callBeginLoc(expr)))
       return true;
 
     if (auto *memberCall = llvm::dyn_cast<clang::CXXMemberCallExpr>(expr))
@@ -515,12 +509,11 @@ public:
 
     Ident calleeId;
     if (auto *callee = expr->getDirectCallee()) {
-      calleeId = usrs_.identFor(callee);
       // Skip internal edges within collapsed paths.
-      if (!funcStack_.empty() &&
-          isCollapsedEdge(funcStack_.back()->getLocation(),
+      if (isCollapsedEdge(funcStack_.back()->getLocation(),
                           callee->getLocation()))
         return true;
+      calleeId = usrs_->identFor(callee);
     } else {
       // Indirect call — record with placeholder name (synth identity: no
       // decl backs it).
@@ -536,7 +529,7 @@ public:
       if (expr->getNumArgs() > 0) {
         GuardEntry guard;
         guard.conditionText = getSourceText(expr->getArg(0));
-        guard.location = formatLocation(callBeginLoc(expr));
+        guard.location = formatLocation(loc);
         guard.inTrueBranch = true;
         guard.isAssertion = true;
         // Assertions don't create a scope — they guard everything after
@@ -549,31 +542,24 @@ public:
       return true;
     }
 
-    CallSiteContext ctx = buildContext(caller, calleeId,
-                                       callBeginLoc(expr));
+    CallSiteContext ctx = buildContext(caller, calleeId, loc);
     index_.addCallSiteContext(std::move(ctx));
     return true;
   }
 
   bool VisitCXXConstructExpr(clang::CXXConstructExpr *expr) {
+    auto *ctor = expr->getConstructor();
+    if (funcStack_.empty() || !ctor || ctor->isImplicit())
+      return true;
+    const clang::SourceLocation loc = expr->getBeginLoc();
+    if (!isInUserCode(loc) ||
+        isCollapsedEdge(funcStack_.back()->getLocation(), ctor->getLocation()))
+      return true;
     Ident caller = getCurrentFunction();
     if (caller.display.empty())
       return true;
 
-    if (!isInUserCode(expr->getBeginLoc()))
-      return true;
-
-    auto *ctor = expr->getConstructor();
-    if (!ctor || ctor->isImplicit())
-      return true;
-
-    // Skip internal edges within collapsed paths.
-    if (!funcStack_.empty() &&
-        isCollapsedEdge(funcStack_.back()->getLocation(), ctor->getLocation()))
-      return true;
-
-    CallSiteContext ctx = buildContext(caller, usrs_.identFor(ctor),
-                                       expr->getBeginLoc());
+    CallSiteContext ctx = buildContext(caller, usrs_->identFor(ctor), loc);
     index_.addCallSiteContext(std::move(ctx));
     return true;
   }
@@ -595,8 +581,10 @@ public:
   // under the same conditions: a path that ends at the throw has the try
   // scopes around the expression.
   bool VisitCXXThrowExpr(clang::CXXThrowExpr *expr) {
+    if (funcStack_.empty() || !isInUserCode(expr->getThrowLoc()))
+      return true;
     Ident caller = getCurrentFunction();
-    if (caller.display.empty() || !isInUserCode(expr->getThrowLoc()))
+    if (caller.display.empty())
       return true;
     index_.addCallSiteContext(
         buildContext(caller, throwCalleeIdent(expr->getSubExpr() == nullptr),
@@ -609,15 +597,13 @@ private:
                             clang::SourceLocation loc) {
     if (!fn)
       return; // unresolved: the type or the operand is dependent
+    if (funcStack_.empty() || !isInUserCode(loc) ||
+        isCollapsedEdge(funcStack_.back()->getLocation(), fn->getLocation()))
+      return;
     Ident caller = getCurrentFunction();
     if (caller.display.empty())
       return;
-    if (!isInUserCode(loc))
-      return;
-    if (!funcStack_.empty() &&
-        isCollapsedEdge(funcStack_.back()->getLocation(), fn->getLocation()))
-      return;
-    index_.addCallSiteContext(buildContext(caller, usrs_.identFor(fn), loc));
+    index_.addCallSiteContext(buildContext(caller, usrs_->identFor(fn), loc));
   }
 
   ControlFlowIndex &index_;
@@ -658,8 +644,7 @@ private:
 
   bool insideCatchBlock_ = false;
 
-  // Per-TU (usr, display) memo; getCurrentFunction is const but memoizes.
-  mutable UsrCache usrs_;
+  std::shared_ptr<UsrCache> usrs_;
 
   Ident getCurrentFunction() const {
     if (funcStack_.empty())
@@ -678,7 +663,7 @@ private:
           break;
         }
         std::string site =
-            formatLocationHelper(sm_, md->getParent()->getBeginLoc());
+            formatSpellingLocation(sm_, md->getParent()->getBeginLoc());
         std::string parent =
             enclosing.empty() ? std::string("<tu>") : enclosing;
         std::string name = "lambda#" + site + "#" + parent;
@@ -688,11 +673,11 @@ private:
         return id;
       }
     }
-    return usrs_.identFor(top);
+    return usrs_->identFor(top);
   }
 
   std::string formatLocation(clang::SourceLocation loc) const {
-    return formatLocationHelper(sm_, loc);
+    return formatSpellingLocation(sm_, loc);
   }
 
   bool isInUserCode(clang::SourceLocation loc) const {
@@ -835,12 +820,12 @@ private:
     objExpr = objExpr->IgnoreParenImpCasts();
     if (auto *me = llvm::dyn_cast<clang::MemberExpr>(objExpr)) {
       if (auto *field = llvm::dyn_cast<clang::FieldDecl>(me->getMemberDecl()))
-        return usrs_.identFor(field);
+        return usrs_->identFor(field);
       return std::nullopt;
     }
     if (auto *dre = llvm::dyn_cast<clang::DeclRefExpr>(objExpr)) {
       if (auto *var = llvm::dyn_cast<clang::VarDecl>(dre->getDecl()))
-        return usrs_.identFor(var);
+        return usrs_->identFor(var);
     }
     return std::nullopt;
   }
@@ -1227,9 +1212,9 @@ public:
                              ReferenceIndex *references,
                              const std::string &tuPath,
                              DependencySink *depSink)
-      : indexerVisitor_(graph, sm, tuPath),
-        edgeVisitor_(graph, sm, tuPath),
-        cfVisitor_(index, graph, sm, tuPath), sm_(sm), tuPath_(tuPath),
+      : indexerVisitor_(graph, sm, tuPath, usrs_),
+        edgeVisitor_(graph, sm, tuPath, usrs_),
+        cfVisitor_(index, graph, sm, tuPath, usrs_), sm_(sm), tuPath_(tuPath),
         references_(references), lockCfg_(lockCfg), depSink_(depSink) {
     edgeVisitor_.setCollapseFilter(collapse);
     cfVisitor_.setCollapseFilter(collapse);
@@ -1246,7 +1231,7 @@ public:
     cfVisitor_.TraverseDecl(ctx.getTranslationUnitDecl());
     // Fourth traversal of the same AST: symbol reference facts.
     if (references_)
-      ReferenceVisitor(*references_, sm_, tuPath_, lockCfg_).run(ctx);
+      ReferenceVisitor(*references_, sm_, tuPath_, lockCfg_, usrs_).run(ctx);
     if (depSink_ && depSink_->deps) {
       auto opened = openedFiles(sm_, tuPath_);
       std::lock_guard<std::mutex> lock(depSink_->mutex);
@@ -1261,6 +1246,7 @@ public:
   }
 
 private:
+  std::shared_ptr<UsrCache> usrs_ = std::make_shared<UsrCache>();
   CallGraphIndexerVisitor indexerVisitor_;
   CallGraphEdgeVisitor edgeVisitor_;
   ControlFlowContextVisitor cfVisitor_;

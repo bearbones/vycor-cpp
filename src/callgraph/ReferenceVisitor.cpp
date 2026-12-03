@@ -233,8 +233,10 @@ attributeFlags(const clang::NamedDecl *decl,
 ReferenceVisitor::ReferenceVisitor(ReferenceIndex &index,
                                    clang::SourceManager &sm,
                                    const std::string &tuPath,
-                                   const LockTypeConfig *lockCfg)
-    : index_(index), sm_(sm), tuPath_(tuPath), lockCfg_(lockCfg) {}
+                                   const LockTypeConfig *lockCfg,
+                                   std::shared_ptr<UsrCache> usrs)
+    : index_(index), sm_(sm), tuPath_(tuPath), usrs_(std::move(usrs)),
+      lockCfg_(lockCfg) {}
 
 void ReferenceVisitor::run(clang::ASTContext &ctx) {
   ctx_ = &ctx;
@@ -1917,7 +1919,7 @@ uint32_t ReferenceVisitor::currentLocksetWithoutOnce() {
 
 uint32_t ReferenceVisitor::lockIdentity(const clang::NamedDecl *decl,
                                         llvm::StringRef prefix) {
-  const Ident &ident = usrs_.identFor(decl);
+  const Ident &ident = usrs_->identFor(decl);
   std::string usr = (prefix + ident.usr).str();
   auto [it, inserted] = lockIdentOf_.try_emplace(
       usr, static_cast<uint32_t>(lockIdents_.size()));
@@ -3172,7 +3174,7 @@ ReferenceVisitor::Id ReferenceVisitor::lowerEntity(
     return rec.usr;
   }
 
-  const Ident &ident = usrs_.identFor(entity.decl);
+  const Ident &ident = usrs_->identFor(entity.decl);
   rec.usr = index_.internText(ident.usr);
   rec.name = index_.internText(ident.display);
   if (const auto *var = llvm::dyn_cast<clang::VarDecl>(entity.decl);
@@ -3381,7 +3383,7 @@ void ReferenceVisitor::spliceTransparent(
     }
   }
 
-  llvm::DenseMap<uint64_t, RefAcc> spliced;
+  RefMap spliced;
   // Uses folded into a reference the code as written holds: (key, facts).
   std::vector<std::pair<uint64_t, RefAcc>> intoWritten;
   size_t kept = 0;

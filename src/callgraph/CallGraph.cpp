@@ -54,6 +54,7 @@ CallGraph::CallGraph(CallGraph &&other) noexcept {
   tuNodes_ = std::move(other.tuNodes_);
   liveEdgeCount_ = other.liveEdgeCount_;
   readOnly_ = other.readOnly_;
+  other.lastContributorPath_.clear();
   other.liveEdgeCount_ = 0;
   other.readOnly_ = false;
 }
@@ -63,6 +64,7 @@ CallGraph &CallGraph::operator=(CallGraph &&other) noexcept {
     return *this;
   std::scoped_lock lock(mutex_, other.mutex_);
   interner_ = std::move(other.interner_);
+  lastContributorPath_.clear();
   nodes_ = std::move(other.nodes_);
   byName_ = std::move(other.byName_);
   edges_ = std::move(other.edges_);
@@ -80,6 +82,7 @@ CallGraph &CallGraph::operator=(CallGraph &&other) noexcept {
   tuNodes_ = std::move(other.tuNodes_);
   liveEdgeCount_ = other.liveEdgeCount_;
   readOnly_ = other.readOnly_;
+  other.lastContributorPath_.clear();
   other.liveEdgeCount_ = 0;
   other.readOnly_ = false;
   return *this;
@@ -89,8 +92,7 @@ void CallGraph::reserveNodes(size_t n) {
   std::lock_guard<std::mutex> lock(mutex_);
   nodes_.reserve(n);
   nodeContributors_.reserve(n);
-  outEdges_.reserve(n);
-  inEdges_.reserve(n);
+  byName_.reserve(n);
 }
 
 void CallGraph::reserveEdges(size_t n) {
@@ -132,8 +134,8 @@ void CallGraph::addNode(CallGraphNode node, const std::string &tuPath) {
   makeIndexText(node.qualifiedName);
   makeIndexText(node.file);
   makeIndexText(node.enclosingClass);
-  SId nameId = interner_.intern(node.usr);
-  SId displayId = interner_.intern(node.qualifiedName);
+  const auto [nameId, displayId] =
+      interner_.internBatch<2>({node.usr, node.qualifiedName});
   auto it = nodes_.find(nameId);
   if (it == nodes_.end()) {
     auto &candidates = byName_[displayId];
@@ -156,7 +158,7 @@ void CallGraph::addNode(CallGraphNode node, const std::string &tuPath) {
       it->second.enclosingClass = std::move(node.enclosingClass);
   }
   if (!tuPath.empty()) {
-    SId tuId = internRaw(tuPath);
+    SId tuId = contributorId(tuPath);
     if (nodeContributors_[nameId].insert(tuId).second)
       tuNodes_[tuId].push_back(nameId);
   }
@@ -183,6 +185,16 @@ CallGraph::SId CallGraph::internRaw(const std::string &s) {
                              : interner_.intern(s);
 }
 
+CallGraph::SId CallGraph::contributorId(const std::string &tuPath) {
+  // Caller holds mutex_ and only passes a nonempty path.
+  if (tuPath != lastContributorPath_) {
+    const SId id = internRaw(tuPath);
+    lastContributorPath_ = tuPath;
+    lastContributorId_ = id;
+  }
+  return lastContributorId_;
+}
+
 std::optional<CallGraph::SId> CallGraph::findText(const std::string &s) const {
   return isValidUtf8(s) ? interner_.find(s) : interner_.find(toIndexText(s));
 }
@@ -197,7 +209,7 @@ CallGraph::resolveUsrIds(const std::string &name) const {
     return {*id};
   auto it = byName_.find(*id);
   if (it != byName_.end() && !it->second.empty())
-    return it->second;
+    return {it->second.begin(), it->second.end()};
   // Unregistered endpoint (edge without a node): usr and display coincide.
   return {*id};
 }
@@ -231,10 +243,15 @@ void CallGraph::addEdge(CallGraphEdge edge, const std::string &tuPath) {
   }
   if (auto hook = g_edgeInsertHook.load(std::memory_order_relaxed))
     hook(edge);
+  makeIndexText(edge.callerName);
+  makeIndexText(edge.calleeName);
+  makeIndexText(edge.callSite);
+  const auto [caller, callee, site] =
+      interner_.internBatch<3>({edge.callerName, edge.calleeName, edge.callSite});
   StoredEdge se;
-  se.caller = internRaw(edge.callerName);
-  se.callee = internRaw(edge.calleeName);
-  se.callSite = internRaw(edge.callSite);
+  se.caller = caller;
+  se.callee = callee;
+  se.callSite = site;
   se.kind = edge.kind;
   se.confidence = edge.confidence;
   se.execContext = edge.execContext;
@@ -258,7 +275,7 @@ void CallGraph::addEdge(CallGraphEdge edge, const std::string &tuPath) {
     ++liveEdgeCount_;
   }
   if (!tuPath.empty()) {
-    SId tuId = internRaw(tuPath);
+    SId tuId = contributorId(tuPath);
     tuEdges_[tuId].push_back(idx);
   }
 }
@@ -969,8 +986,8 @@ void CallGraph::compact() {
   }
   std::deque<StoredEdge> newEdges;
   std::unordered_map<EdgeKey, size_t, EdgeKeyHash> newIndex;
-  std::unordered_map<SId, std::vector<size_t>> newOut;
-  std::unordered_map<SId, std::vector<size_t>> newIn;
+  EdgeLists newOut;
+  EdgeLists newIn;
 
   // Old index -> new index, for remapping TU provenance.
   std::unordered_map<size_t, size_t> remap;

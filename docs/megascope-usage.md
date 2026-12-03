@@ -607,6 +607,13 @@ Plugin flags (`--output=<path>`, `--entry-point=<fn>`, `--collapse-paths=<p>`,
 `--no-wait`) can be passed via `-fplugin-arg-vycor-megascope-<flag>` or
 `-Xclang -plugin-arg-vycor-megascope -Xclang <flag>`.
 
+With Clang 21 or later, a C++ object build using one traditional precompiled
+header can reuse class-template member information across source files. The
+first eligible compile in each object directory writes
+`.vycor/pch-members-v1-clang<major>.cache`. Later compiles verify the PCH
+contents before reuse. Concurrent jobs can continue indexing while another
+job writes the table. The cache can be removed with its object directory.
+
 ### Share an index with the Rust core and Python tools
 
 The native snapshot format is `.vycs`. To exchange data with the Rust

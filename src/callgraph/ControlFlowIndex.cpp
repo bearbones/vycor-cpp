@@ -197,8 +197,6 @@ void ControlFlowIndex::reserveContexts(size_t n) {
   if (mapped_)
     return;
   std::lock_guard<std::mutex> lock(mutex_);
-  byCallee_.reserve(n);
-  byCaller_.reserve(n);
   bySite_.reserve(n);
 }
 
@@ -933,7 +931,7 @@ size_t ControlFlowIndex::removeTUs(const std::vector<std::string> &tuPaths) {
     ++removed;
   }
 
-  auto scrub = [&dead](std::vector<size_t> &v) {
+  auto scrub = [&dead](auto &v) {
     v.erase(std::remove_if(v.begin(), v.end(),
                            [&](size_t i) { return dead.count(i) > 0; }),
             v.end());
@@ -972,11 +970,11 @@ void ControlFlowIndex::compact() {
   std::lock_guard<std::mutex> lock(mutex_);
   std::deque<StoredContext> newCtx;
 
-  std::unordered_map<SId, std::vector<size_t>> newByCallee;
-  std::unordered_map<SId, std::vector<size_t>> newByCaller;
-  std::unordered_map<SId, std::vector<size_t>> newByCalleeDisplay;
-  std::unordered_map<SId, std::vector<size_t>> newByCallerDisplay;
-  std::unordered_map<SId, std::vector<size_t>> newBySite;
+  ContextLists newByCallee;
+  ContextLists newByCaller;
+  ContextLists newByCalleeDisplay;
+  ContextLists newByCallerDisplay;
+  ContextLists newBySite;
   std::unordered_map<SId, std::vector<size_t>> newByTu;
   std::vector<size_t> newNoProvenance;
 

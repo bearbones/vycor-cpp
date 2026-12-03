@@ -26,7 +26,11 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <atomic>
+#include <charconv>
+#include <iterator>
+#include <limits>
 #include <memory>
+#include <optional>
 
 namespace {
 
@@ -88,14 +92,29 @@ static std::string getFilePathHelper(clang::SourceManager &sm,
   return "<unknown>";
 }
 
-static std::string formatLocationHelper(clang::SourceManager &sm,
-                                        clang::SourceLocation loc) {
-  auto sLoc = sm.getSpellingLoc(loc);
-  llvm::SmallString<128> buf;
-  llvm::raw_svector_ostream os(buf);
-  os << sm.getFilename(sLoc) << ':' << sm.getSpellingLineNumber(sLoc) << ':'
-     << sm.getSpellingColumnNumber(sLoc);
-  return std::string(buf.str());
+std::string formatSpellingLocation(clang::SourceManager &sm,
+                                   clang::SourceLocation loc) {
+  const auto spelling = sm.getSpellingLoc(loc);
+  if (spelling.isInvalid())
+    return ":0:0";
+
+  const auto [file, offset] = sm.getDecomposedLoc(spelling);
+  const auto entry = sm.getFileEntryRefForID(file);
+  const llvm::StringRef name = entry ? entry->getName() : llvm::StringRef();
+  constexpr auto digits = std::numeric_limits<unsigned>::digits10 + 1;
+  char suffix[2 * (1 + digits)];
+  suffix[0] = ':';
+  auto end = std::to_chars(suffix + 1, suffix + 1 + digits,
+                           sm.getLineNumber(file, offset)).ptr;
+  *end++ = ':';
+  end = std::to_chars(end, std::end(suffix),
+                      sm.getColumnNumber(file, offset)).ptr;
+  std::string result;
+  result.reserve(name.size() + (end - suffix));
+  if (!name.empty())
+    result.append(name.data(), name.size());
+  result.append(suffix, end);
+  return result;
 }
 
 // Stable synthetic name for a lambda closure: "lambda#file:line:col#enclosing".
@@ -232,8 +251,9 @@ static ExecutionContext spawnerContextFor(llvm::StringRef qualifiedName) {
 
 CallGraphIndexerVisitor::CallGraphIndexerVisitor(CallGraph &graph,
                                                  clang::SourceManager &sm,
-                                                 const std::string &tuPath)
-    : graph_(graph), sm_(sm), tuPath_(tuPath) {}
+                                                 const std::string &tuPath,
+                                                 std::shared_ptr<UsrCache> usrs)
+    : graph_(graph), sm_(sm), tuPath_(tuPath), usrs_(std::move(usrs)) {}
 
 std::string CallGraphIndexerVisitor::getFilePath(
     clang::SourceLocation loc) const {
@@ -242,7 +262,7 @@ std::string CallGraphIndexerVisitor::getFilePath(
 
 std::string CallGraphIndexerVisitor::formatLocation(
     clang::SourceLocation loc) const {
-  return formatLocationHelper(sm_, loc);
+  return formatSpellingLocation(sm_, loc);
 }
 
 Ident CallGraphIndexerVisitor::getCurrentFunction() const {
@@ -266,7 +286,7 @@ Ident CallGraphIndexerVisitor::getCurrentFunction() const {
           sm_, md->getParent()->getBeginLoc(), enclosing));
     }
   }
-  return usrs_.identFor(top);
+  return usrs_->identFor(top);
 }
 
 bool CallGraphIndexerVisitor::TraverseFunctionDecl(
@@ -321,7 +341,7 @@ bool CallGraphIndexerVisitor::VisitFunctionDecl(clang::FunctionDecl *decl) {
   if (decl->getPreviousDecl())
     return true;
 
-  const Ident &id = usrs_.identFor(decl);
+  const Ident &id = usrs_->identFor(decl);
   CallGraphNode node;
   node.usr = id.usr;
   node.qualifiedName = id.display;
@@ -368,12 +388,27 @@ bool CallGraphIndexerVisitor::VisitClassTemplateDecl(
     const clang::CXXRecordDecl *def = spec->getDefinition();
     if (def && def == spec && !def->isInvalidDecl() &&
         !def->isDependentContext())
-      recordClass(def);
+      recordClass(def, true);
   }
   return true;
 }
 
-void CallGraphIndexerVisitor::recordClass(const clang::CXXRecordDecl *decl) {
+void CallGraphIndexerVisitor::recordClass(const clang::CXXRecordDecl *decl,
+                                          bool specialization) {
+  const bool hasBases = decl->getNumBases() != 0;
+  // Walking methods and bases can deserialize declarations from a PCH or
+  // module. Preserve that order: it determines the first use of graph IDs.
+  // Dependent bases can supply virtual methods at instantiation.
+  const bool skipSpecialization =
+      specialization && decl->isFromASTFile() &&
+      PchMemberLookup::activeFor(ctx_) && !decl->isPolymorphic() &&
+      !decl->isDependentContext() && !decl->isInvalidDecl();
+  const bool needsMethodWalk =
+      !skipSpecialization &&
+      (!ctx_ || ctx_->getExternalSource() || decl->isPolymorphic() ||
+       (hasBases && decl->isDependentContext()) || decl->isInvalidDecl());
+  if (!hasBases && !needsMethodWalk)
+    return;
   std::string className = decl->getQualifiedNameAsString();
 
   // Record base class relationships.
@@ -383,26 +418,42 @@ void CallGraphIndexerVisitor::recordClass(const clang::CXXRecordDecl *decl) {
       graph_.addDerivedClass(baseType->getQualifiedNameAsString(), className, tuPath_);
   }
 
+  if (!needsMethodWalk) {
+    if (skipSpecialization && hasBases) {
+      // Resolve base types in the traversal order used by computeEffectiveImpls.
+      // A nonpolymorphic specialization contributes no virtual method targets.
+      llvm::SmallVector<const clang::CXXRecordDecl *, 8> hierarchy{decl};
+      for (size_t i = 0; i < hierarchy.size(); ++i) {
+        const auto *current = hierarchy[i];
+        for (const auto &base : current->bases()) {
+          auto *baseDecl = base.getType()->getAsCXXRecordDecl();
+          if (baseDecl && baseDecl->isThisDeclarationADefinition())
+            hierarchy.push_back(baseDecl);
+        }
+      }
+    }
+    return;
+  }
+
   // Record virtual method overrides (methods overload: usr-keyed).
   for (auto *method : decl->methods()) {
     if (!method->isVirtual() || method->isImplicit())
       continue;
 
-    std::string methodUsr = usrs_.identFor(method).usr;
+    std::string methodUsr = usrs_->identFor(method).usr;
     for (auto *overridden : method->overridden_methods()) {
-      graph_.addMethodOverride(usrs_.identFor(overridden).usr,
+      graph_.addMethodOverride(usrs_->identFor(overridden).usr,
                                methodUsr, tuPath_);
     }
   }
 
   // Compute effective implementations for concrete classes.
   if (!decl->isAbstract())
-    computeEffectiveImpls(decl);
+    computeEffectiveImpls(decl, className);
 }
 
 void CallGraphIndexerVisitor::computeEffectiveImpls(
-    const clang::CXXRecordDecl *cls) {
-  std::string className = cls->getQualifiedNameAsString();
+    const clang::CXXRecordDecl *cls, const std::string &className) {
   llvm::SmallDenseSet<const clang::IdentifierInfo *, 16> handledMethodNames;
 
   // Walk from most-derived (cls) upward through bases.
@@ -425,7 +476,7 @@ void CallGraphIndexerVisitor::computeEffectiveImpls(
         if (methodId)
           handledMethodNames.insert(methodId);
         // Class stays display-keyed; the impl method is usr-keyed.
-        graph_.addEffectiveImpl(className, usrs_.identFor(method).usr,
+        graph_.addEffectiveImpl(className, usrs_->identFor(method).usr,
                                 tuPath_);
       }
     }
@@ -497,7 +548,7 @@ bool CallGraphIndexerVisitor::VisitReturnStmt(clang::ReturnStmt *stmt) {
       Ident enclosing = getCurrentFunction();
       if (!enclosing.usr.empty()) {
         graph_.addFunctionReturn(enclosing.usr,
-                                 usrs_.identFor(funcDecl).usr, tuPath_);
+                                 usrs_->identFor(funcDecl).usr, tuPath_);
       }
     }
   }
@@ -511,8 +562,9 @@ bool CallGraphIndexerVisitor::VisitReturnStmt(clang::ReturnStmt *stmt) {
 
 CallGraphEdgeVisitor::CallGraphEdgeVisitor(CallGraph &graph,
                                            clang::SourceManager &sm,
-                                           const std::string &tuPath)
-    : graph_(graph), sm_(sm), tuPath_(tuPath) {}
+                                           const std::string &tuPath,
+                                           std::shared_ptr<UsrCache> usrs)
+    : graph_(graph), sm_(sm), tuPath_(tuPath), usrs_(std::move(usrs)) {}
 
 std::string CallGraphEdgeVisitor::getFilePath(
     clang::SourceLocation loc) const {
@@ -521,7 +573,7 @@ std::string CallGraphEdgeVisitor::getFilePath(
 
 std::string CallGraphEdgeVisitor::formatLocation(
     clang::SourceLocation loc) const {
-  return formatLocationHelper(sm_, loc);
+  return formatSpellingLocation(sm_, loc);
 }
 
 Ident CallGraphEdgeVisitor::getCurrentFunction() const {
@@ -544,7 +596,7 @@ Ident CallGraphEdgeVisitor::getCurrentFunction() const {
           sm_, md->getParent()->getBeginLoc(), enclosing));
     }
   }
-  return usrs_.identFor(top);
+  return usrs_->identFor(top);
 }
 
 Ident CallGraphEdgeVisitor::identForCallee(const clang::FunctionDecl *decl) {
@@ -555,7 +607,7 @@ Ident CallGraphEdgeVisitor::identForCallee(const clang::FunctionDecl *decl) {
     scheduleBody(decl);
     return lambdaIdentOf(llvm::cast<clang::CXXMethodDecl>(decl)->getParent());
   }
-  Ident id = usrs_.identFor(decl);
+  Ident id = usrs_->identFor(decl);
   // The indexer never visits implicit members, and RecursiveASTVisitor
   // does not walk template specializations (implicit instantiations or
   // explicit specializations reached only through the template's
@@ -726,7 +778,7 @@ void CallGraphEdgeVisitor::readBody(const clang::FunctionDecl *decl) {
                   outer ? outer->getQualifiedNameAsString() : std::string());
   } else {
     funcStack_.push_back(fn);
-    const Ident &id = usrs_.identFor(fn);
+    const Ident &id = usrs_->identFor(fn);
     CallGraphNode node = calleeNode(fn, id);
     if (node.usr.empty()) {
       node.usr = id.usr;
@@ -1131,13 +1183,24 @@ std::string CallGraphEdgeVisitor::enclosingNonLambdaName() const {
 
 void CallGraphEdgeVisitor::processCallableArgs(
     llvm::ArrayRef<clang::Expr *> args, const std::string &callerUsr,
-    clang::SourceLocation callSite, ExecutionContext spawnerCtx) {
-  const bool isSpawner = spawnerCtx != ExecutionContext::Synchronous;
-  const EdgeKind ptrEdgeKind =
-      isSpawner ? EdgeKind::ThreadEntry : EdgeKind::FunctionPointer;
-  const EdgeKind lambdaEdgeKind =
-      isSpawner ? EdgeKind::ThreadEntry : EdgeKind::LambdaCall;
-  const std::string siteStr = formatLocation(callSite);
+    clang::SourceLocation callSite, const clang::FunctionDecl *callee) {
+  // Most calls have no callable argument to record. Compute their shared
+  // edge metadata when the first callable argument is found.
+  std::optional<std::string> site;
+  ExecutionContext context = ExecutionContext::Synchronous;
+  auto addArgumentEdge = [&](const std::string &target, EdgeKind kind,
+                             unsigned depth) {
+    if (!site) {
+      site = formatLocation(callSite);
+      if (callee)
+        context = spawnerContextFor(callee->getQualifiedNameAsString());
+    }
+    if (context != ExecutionContext::Synchronous &&
+        kind != EdgeKind::FunctionPointerReturn)
+      kind = EdgeKind::ThreadEntry;
+    graph_.addEdge({callerUsr, target, kind, Confidence::Proven, *site,
+                    depth, context}, tuPath_);
+  };
 
   for (auto *argExpr : args) {
     if (!argExpr)
@@ -1149,8 +1212,7 @@ void CallGraphEdgeVisitor::processCallableArgs(
     if (auto *le = asLambdaExpr(argExpr)) {
       Ident lambda = lambdaIdent(lambdaQualifiedName(
           sm_, le->getBeginLoc(), enclosingNonLambdaName()));
-      graph_.addEdge({callerUsr, lambda.usr, lambdaEdgeKind,
-                      Confidence::Proven, siteStr, 1, spawnerCtx}, tuPath_);
+      addArgumentEdge(lambda.usr, EdgeKind::LambdaCall, 1);
       continue;
     }
 
@@ -1163,9 +1225,8 @@ void CallGraphEdgeVisitor::processCallableArgs(
     if (auto *dre = llvm::dyn_cast<clang::DeclRefExpr>(arg)) {
       if (auto *funcDecl =
               llvm::dyn_cast<clang::FunctionDecl>(dre->getDecl())) {
-        graph_.addEdge({callerUsr, identForCallee(funcDecl).usr,
-                        ptrEdgeKind, Confidence::Proven, siteStr, 1,
-                        spawnerCtx}, tuPath_);
+        addArgumentEdge(identForCallee(funcDecl).usr, EdgeKind::FunctionPointer,
+                        1);
         handledRefs_.insert(dre);
       } else if (auto *varDecl =
                      llvm::dyn_cast<clang::VarDecl>(dre->getDecl())) {
@@ -1173,18 +1234,15 @@ void CallGraphEdgeVisitor::processCallableArgs(
         if (fnIt != varCallSources_.end()) {
           // Deferred: the stored callee is the function that produced the
           // pointer; CallGraph::calleesOf joins it through functionReturns_
-          // at query time and synthesizes the ptrEdgeKind edges (empty
+          // at query time and synthesizes the resolved edges (empty
           // joins synthesize nothing). This keeps edge building free of
           // cross-TU reads so all phases share one parse.
-          graph_.addEdge({callerUsr, fnIt->second,
-                          EdgeKind::FunctionPointerReturn, Confidence::Proven,
-                          siteStr, 2, spawnerCtx}, tuPath_);
+          addArgumentEdge(fnIt->second, EdgeKind::FunctionPointerReturn, 2);
           handledRefs_.insert(dre);
         }
         auto lamIt = varLambdaSources_.find(varDecl);
         if (lamIt != varLambdaSources_.end()) {
-          graph_.addEdge({callerUsr, lamIt->second, lambdaEdgeKind,
-                          Confidence::Proven, siteStr, 1, spawnerCtx}, tuPath_);
+          addArgumentEdge(lamIt->second, EdgeKind::LambdaCall, 1);
           handledRefs_.insert(dre);
         }
       }
@@ -1234,16 +1292,10 @@ bool CallGraphEdgeVisitor::VisitCallExpr(clang::CallExpr *expr) {
     }
   }
 
-  // Spawner? (std::async, std::invoke, std::bind, etc. — CallExpr forms.)
-  ExecutionContext spawnerCtx = ExecutionContext::Synchronous;
-  if (auto *direct = expr->getDirectCallee()) {
-    spawnerCtx = spawnerContextFor(direct->getQualifiedNameAsString());
-  }
-
   // Process arguments directly via ArrayRef (zero heap allocation per call).
   processCallableArgs(
       llvm::ArrayRef<clang::Expr *>(expr->getArgs(), expr->getNumArgs()),
-      caller.usr, callBeginLoc(expr), spawnerCtx);
+      caller.usr, callBeginLoc(expr), directCallee);
 
   auto *callee = expr->getDirectCallee();
   if (!callee)
@@ -1342,7 +1394,7 @@ bool CallGraphEdgeVisitor::VisitCXXConstructExpr(
   if (spawnerCtx != ExecutionContext::Synchronous) {
     processCallableArgs(
         llvm::ArrayRef<clang::Expr *>(expr->getArgs(), expr->getNumArgs()),
-        caller.usr, site, spawnerCtx);
+        caller.usr, site, ctor);
   }
 
   // Add constructor edge.

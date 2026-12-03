@@ -38,7 +38,9 @@ class CallGraphIndexerVisitor
     : public clang::RecursiveASTVisitor<CallGraphIndexerVisitor> {
 public:
   CallGraphIndexerVisitor(CallGraph &graph, clang::SourceManager &sm,
-                          const std::string &tuPath = "");
+                          const std::string &tuPath = "",
+                          std::shared_ptr<UsrCache> usrs =
+                              std::make_shared<UsrCache>());
 
   void setASTContext(clang::ASTContext *ctx) { ctx_ = ctx; }
 
@@ -60,14 +62,15 @@ private:
   clang::ASTContext *ctx_ = nullptr;
   std::string tuPath_;
   std::vector<clang::FunctionDecl *> funcStack_;
-  // Per-TU (usr, display) memo; getCurrentFunction is const but memoizes.
-  mutable UsrCache usrs_;
+  std::shared_ptr<UsrCache> usrs_;
 
   std::string getFilePath(clang::SourceLocation loc) const;
   std::string formatLocation(clang::SourceLocation loc) const;
   Ident getCurrentFunction() const;
-  void computeEffectiveImpls(const clang::CXXRecordDecl *cls);
-  void recordClass(const clang::CXXRecordDecl *decl);
+  void computeEffectiveImpls(const clang::CXXRecordDecl *cls,
+                             const std::string &className);
+  void recordClass(const clang::CXXRecordDecl *decl,
+                   bool specialization = false);
 };
 
 // Phase 2 visitor: builds call edges.
@@ -75,7 +78,9 @@ class CallGraphEdgeVisitor
     : public clang::RecursiveASTVisitor<CallGraphEdgeVisitor> {
 public:
   CallGraphEdgeVisitor(CallGraph &graph, clang::SourceManager &sm,
-                       const std::string &tuPath = "");
+                       const std::string &tuPath = "",
+                       std::shared_ptr<UsrCache> usrs =
+                           std::make_shared<UsrCache>());
 
   void setASTContext(clang::ASTContext *ctx) { ctx_ = ctx; }
   void setCollapseFilter(const CollapseFilter *filter) { collapse_ = filter; }
@@ -143,8 +148,7 @@ private:
   // and downstream callers can resolve the synthetic lambda USR.
   llvm::DenseMap<const clang::VarDecl *, std::string> varLambdaSources_;
 
-  // Per-TU (usr, display) memo; getCurrentFunction is const but memoizes.
-  mutable UsrCache usrs_;
+  std::shared_ptr<UsrCache> usrs_;
 
   // Callee decls whose node this visitor registered (see identForCallee).
   llvm::DenseSet<const clang::FunctionDecl *> auxNodes_;
@@ -232,13 +236,12 @@ private:
   // Shared argument scan for both CallExpr and CXXConstructExpr spawners.
   // Emits edges from `callerUsr` for every argument that resolves to a
   // callable (FunctionDecl, LambdaExpr, or a local var tracked in
-  // varCallSources_ / varLambdaSources_). If `spawnerCtx` is Synchronous,
-  // emits FunctionPointer edges; otherwise emits ThreadEntry edges with the
-  // given context.
+  // varCallSources_ / varLambdaSources_). For a known spawner, callable
+  // arguments run in the spawner's execution context.
   void processCallableArgs(llvm::ArrayRef<clang::Expr *> args,
                            const std::string &callerUsr,
                            clang::SourceLocation callSite,
-                           ExecutionContext spawnerCtx);
+                           const clang::FunctionDecl *callee);
 
   // Resolve the enclosing non-lambda function's qualified name (for synthetic
   // lambda naming).

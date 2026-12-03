@@ -17,10 +17,12 @@
 
 #include "clang/AST/Decl.h"
 #include "clang/Index/USRGeneration.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallString.h"
 
+#include <cstddef>
+#include <deque>
 #include <string>
-#include <unordered_map>
 
 namespace clang {
 class SourceManager;
@@ -46,16 +48,26 @@ inline Ident throwCalleeIdent(bool rethrow) {
                  : Ident{"c:@F@__cxa_throw", "__cxa_throw"};
 }
 
-// Per-visitor (per-TU) memo for (usr, display) generation. USR generation
-// allocates and the visitors resolve the same decls repeatedly, so the pair
-// is computed once per Decl* per visitor instance. Uses std::unordered_map
-// so returned `const Ident &` references remain valid across rehashes.
+// Memoize declaration identities for one AST. The sequential visitors of a
+// combined bake share this cache. Deque entries keep stable addresses when
+// new declarations grow the lookup table.
 class UsrCache {
 public:
+  UsrCache() = default;
+  UsrCache(const UsrCache &) = default;
+  UsrCache(UsrCache &&) = default;
+  UsrCache &operator=(UsrCache &&) = default;
+  UsrCache &operator=(const UsrCache &other) {
+    // Replace the slot map and its storage together if copying succeeds.
+    if (this != &other)
+      *this = UsrCache(other);
+    return *this;
+  }
+
   const Ident &identFor(const clang::NamedDecl *decl) {
     auto it = memo_.find(decl);
     if (it != memo_.end())
-      return it->second;
+      return identities_[it->second];
     Ident id;
     id.display = decl->getQualifiedNameAsString();
     llvm::SmallString<128> buf;
@@ -64,11 +76,15 @@ public:
       id.usr = "vycor-synth:" + id.display;
     else
       id.usr = std::string(buf.str());
-    return memo_.try_emplace(decl, std::move(id)).first->second;
+    const std::size_t slot = identities_.size();
+    identities_.push_back(std::move(id));
+    memo_.try_emplace(decl, slot);
+    return identities_.back();
   }
 
 private:
-  std::unordered_map<const clang::Decl *, Ident> memo_;
+  llvm::DenseMap<const clang::Decl *, std::size_t> memo_;
+  std::deque<Ident> identities_;
 };
 
 // Identity of a lambda's call operator, the one the call graph gives its

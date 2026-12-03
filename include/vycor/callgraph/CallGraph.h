@@ -17,6 +17,9 @@
 
 #include "vycor/callgraph/StringInterner.h"
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
+
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -330,6 +333,7 @@ private:
   // Producers hand in raw bytes, which are stored as index text
   // (callgraph/Utf8.h); lookups take index text, or convert raw bytes.
   SId internRaw(const std::string &s);
+  SId contributorId(const std::string &tuPath);
   std::optional<SId> findText(const std::string &s) const;
 
   // Compact interned edge record. Public queries materialize CallGraphEdge
@@ -401,18 +405,24 @@ private:
 
   mutable std::mutex mutex_;
   StringInterner interner_;
+  // Consecutive registrations from one TU share the same provenance id.
+  // Keep the raw path so distinct byte sequences retain their index escaping.
+  std::string lastContributorPath_;
+  SId lastContributorId_ = 0;
   // Keyed by usr id (F8); qualifiedName is display-only.
   std::unordered_map<SId, CallGraphNode> nodes_;
   // Disambiguation index: display-name id -> usr ids of registered nodes
   // carrying that display name. Maintained by addNode/absorb/removeTU and
   // rebuilt on snapshot load.
-  std::unordered_map<SId, std::vector<SId>> byName_;
+  // A wider key keeps all 32-bit string ids distinct from DenseMap sentinels.
+  llvm::DenseMap<uint64_t, llvm::SmallVector<SId, 1>> byName_;
   // deque, not vector: indices into this container are held by the maps
   // below and must stay stable across growth (see class comment).
   std::deque<StoredEdge> edges_;
   std::unordered_map<EdgeKey, size_t, EdgeKeyHash> edgeIndex_;
-  std::unordered_map<SId, std::vector<size_t>> outEdges_;
-  std::unordered_map<SId, std::vector<size_t>> inEdges_;
+  using EdgeLists = llvm::DenseMap<uint64_t, llvm::SmallVector<size_t, 1>>;
+  EdgeLists outEdges_;
+  EdgeLists inEdges_;
 
   std::unordered_map<SId, std::vector<SId>> derivedClasses_;
   std::unordered_map<SId, std::vector<SId>> methodOverrides_;

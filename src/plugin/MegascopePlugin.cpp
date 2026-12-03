@@ -34,6 +34,7 @@
 // `-o <file.o>` extension with `.vycs` (e.g. `foo.o` -> `foo.vycs`).
 // ============================================================================
 
+#include "PchMemberCache.h"
 #include "vycor/callgraph/AtomicFile.h"
 #include "vycor/callgraph/ChannelIndex.h"
 #include "vycor/callgraph/ControlFlowIndex.h"
@@ -109,23 +110,47 @@ public:
                           std::vector<std::string> entryPoints,
                           LockTypeConfig lockCfg,
                           ChannelTypeConfig channelCfg, bool noWait,
-                          bool durable, bool verbose)
+                          bool durable, bool verbose, bool disableFree)
       : tuPath_(std::move(tuPath)), outputPath_(std::move(outputPath)),
         emitShardPath_(std::move(emitShardPath)),
         emitMgscPath_(std::move(emitMgscPath)),
         collapsePaths_(std::move(collapsePaths)),
         entryPoints_(std::move(entryPoints)), lockCfg_(std::move(lockCfg)),
         channelCfg_(std::move(channelCfg)), noWait_(noWait), durable_(durable),
-        verbose_(verbose),
+        verbose_(verbose), disableFree_(disableFree),
         bakeStartNs_(static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::system_clock::now().time_since_epoch())
                 .count())) {}
 
+#if CLANG_VERSION_MAJOR >= 21
+  NativePchMemberGuard *pchGuard = nullptr;
+#endif
   void HandleTranslationUnit(clang::ASTContext &ctx) override {
-    BakedIndexes baked =
-        bakeParsedTU(ctx, tuPath_, collapsePaths_, lockCfg_, channelCfg_);
+#if CLANG_VERSION_MAJOR >= 21
+    PchMemberLookup::Scope binding(ctx, pchGuard ? &pchGuard->lookup : nullptr);
+    auto training = pchGuard ? pchGuard->startTraining(ctx) : nullptr;
+#endif
+    auto bake = [&] {
+      return bakeParsedTU(ctx, tuPath_, collapsePaths_, lockCfg_, channelCfg_);
+    };
+    if (disableFree_) {
+      // Clang retains this AST for the rest of a one-shot compile. An
+      // embedding that releases the AST also runs the index destructor.
+      auto *baked = new (ctx, alignof(BakedIndexes)) BakedIndexes(bake());
+      ctx.addDestruction(baked);
+      saveIndexes(*baked);
+    } else {
+      saveIndexes(bake());
+    }
+#if CLANG_VERSION_MAJOR >= 21
+    if (training)
+      pchGuard->publishTraining(*training);
+#endif
+  }
 
+private:
+  void saveIndexes(const BakedIndexes &baked) {
     SnapshotMeta meta;
     meta.collapsePaths = collapsePaths_;
     meta.lockAllowlist = lockCfg_.userAllowlist;
@@ -192,7 +217,6 @@ public:
     saveOneTarget(emitMgscPath_, /*forceShard=*/false, /*forceMgsc=*/true);
   }
 
-private:
   std::string tuPath_;
   std::string outputPath_;
   std::string emitShardPath_;
@@ -204,6 +228,7 @@ private:
   bool noWait_;
   bool durable_;
   bool verbose_;
+  bool disableFree_;
   uint64_t bakeStartNs_;
 };
 
@@ -349,11 +374,25 @@ public:
     ChannelTypeConfig channelCfg = channelCfg_;
     mergeExtensionConfig(orgCfg_, lockCfg, channelCfg, collapsePaths);
 
-    return std::make_unique<MegascopePluginConsumer>(
+    auto indexer = std::make_unique<MegascopePluginConsumer>(
         std::move(tuPath), std::move(outPath), opts_.emitShardPath,
         opts_.emitMgscPath, std::move(collapsePaths), opts_.entryPoints,
         std::move(lockCfg), std::move(channelCfg), opts_.noWait, opts_.durable,
-        opts_.verbose);
+        opts_.verbose, static_cast<bool>(ci.getFrontendOpts().DisableFree));
+#if CLANG_VERSION_MAJOR >= 21
+    auto cachePath = objectPchMemberTable(ci);
+    if (!cachePath.empty()) {
+      auto guard = std::make_unique<NativePchMemberGuard>(
+          ci, std::move(cachePath), opts_.verbose);
+      indexer->pchGuard = guard.get();
+      std::vector<std::unique_ptr<clang::ASTConsumer>> consumers;
+      consumers.reserve(2);
+      consumers.emplace_back(std::move(guard));
+      consumers.emplace_back(std::move(indexer));
+      return std::make_unique<clang::MultiplexConsumer>(std::move(consumers));
+    }
+#endif
+    return indexer;
   }
 
 private:

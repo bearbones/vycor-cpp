@@ -27,6 +27,9 @@
 
 #include "llvm/ADT/STLFunctionalExtras.h"
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
+
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -435,16 +438,18 @@ private:
   std::unordered_map<std::string, uint32_t> guardSetIds_;
   std::unordered_map<std::string, uint32_t> raiiSetIds_;
 
+  // A wider key keeps all 32-bit string ids distinct from DenseMap sentinels.
+  using ContextLists = llvm::DenseMap<uint64_t, llvm::SmallVector<size_t, 1>>;
   // Keyed by usr id; the *Display_ twins are keyed by display-name id and
   // carry only contexts whose display differs from the usr, so by-name
   // queries keep working after the F8 identity shift.
-  std::unordered_map<SId, std::vector<size_t>> byCallee_;
-  std::unordered_map<SId, std::vector<size_t>> byCaller_;
-  std::unordered_map<SId, std::vector<size_t>> byCalleeDisplay_;
-  std::unordered_map<SId, std::vector<size_t>> byCallerDisplay_;
+  ContextLists byCallee_;
+  ContextLists byCaller_;
+  ContextLists byCalleeDisplay_;
+  ContextLists byCallerDisplay_;
   // Spelling -> contexts. Vector-valued (F8): macro expansion gives several
   // call sites one spelling; contextAtSite disambiguates by caller.
-  std::unordered_map<SId, std::vector<size_t>> bySite_;
+  ContextLists bySite_;
   // TU provenance reverse index: removeTU visits exactly the TU's own
   // contexts instead of scanning all of them (6.37M on the llvm testbed).
   // Contexts recorded without a tuPath (hand-built tests, pre-provenance

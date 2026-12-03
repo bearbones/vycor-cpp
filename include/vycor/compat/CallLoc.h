@@ -20,6 +20,12 @@
 #include "clang/AST/Stmt.h"
 #include "clang/Basic/SourceLocation.h"
 
+#include <string>
+
+namespace clang {
+class SourceManager;
+}
+
 namespace vycor {
 
 // Where a call expression starts as spelled: `f(x)` -> `f`, `p->f()` and
@@ -36,6 +42,10 @@ namespace vycor {
 inline clang::SourceLocation callBeginLoc(const clang::CallExpr *call) {
   return static_cast<const clang::Stmt *>(call)->getBeginLoc();
 }
+
+// Physical spelling coordinates used in persisted call sites and contexts.
+std::string formatSpellingLocation(clang::SourceManager &sm,
+                                   clang::SourceLocation loc);
 
 } // namespace vycor
 
