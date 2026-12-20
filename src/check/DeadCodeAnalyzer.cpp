@@ -40,15 +40,15 @@ void DeadCodeAnalyzer::analyzeOptimistic() {
   bfs(/*includeVirtualPlausible=*/true, optimisticAlive_);
 }
 
-void DeadCodeAnalyzer::bfs(bool includeVirtualPlausible,
-                           std::set<std::string> &alive) {
+void DeadCodeAnalyzer::bfs(bool includeVirtualPlausible, AliveSet &aliveIds) {
   // Walk in interned-id space over calleeRefsOf so two overloads sharing a
   // display name keep disjoint reachability AND we avoid copying 5 strings
   // per edge across the entire call graph.
   using SId = StringInterner::Id;
   const StringInterner &interner = graph_.interner();
-  llvm::DenseSet<SId> aliveIds;
   std::deque<SId> queue;
+  // The current node's edges; refilled per node.
+  std::vector<CallGraph::EdgeRef> edges;
 
   auto seed = [&](const std::string &name) {
     for (const auto &usr : graph_.usrsForName(name)) {
@@ -143,7 +143,8 @@ void DeadCodeAnalyzer::bfs(bool includeVirtualPlausible,
       const SId current = queue.front();
       queue.pop_front();
 
-      for (const auto &edge : graph_.calleeRefsOf(current)) {
+      graph_.calleeRefsOf(current, edges);
+      for (const auto &edge : edges) {
         if (edge.kind == EdgeKind::ConstructorCall) {
           const auto *calleeNode =
               graph_.findNode(interner.resolve(edge.callee));
@@ -182,37 +183,40 @@ void DeadCodeAnalyzer::bfs(bool includeVirtualPlausible,
       deferredVirtualTargets = std::move(stillDeferred);
     }
   }
+}
 
-  for (SId id : aliveIds)
-    alive.insert(interner.resolve(id));
+std::vector<DeadCodeAnalyzer::NameVerdict>
+DeadCodeAnalyzer::getNameVerdicts() const {
+  // Alive sets hold usrs; verdicts are per DISPLAY name (the shape
+  // consumers query by). When overloads share a display name the merged
+  // entry takes the most-alive verdict, the by-name union view; the
+  // usr-carrying tool responses expose the per-overload split.
+  std::vector<NameVerdict> verdicts;
+  verdicts.reserve(graph_.nodeCount());
+  graph_.forEachDisplayName(
+      [&](const std::string &name, const CallGraphNode &node,
+          llvm::ArrayRef<StringInterner::Id> usrIds) {
+        Liveness liveness = Liveness::Dead;
+        for (StringInterner::Id usrId : usrIds) {
+          if (pessimisticAlive_.contains(usrId)) {
+            liveness = Liveness::Alive;
+            break;
+          }
+          if (optimisticAlive_.contains(usrId))
+            liveness = Liveness::OptimisticallyAlive;
+        }
+        verdicts.push_back({&name, &node, liveness});
+      });
+  return verdicts;
 }
 
 std::unordered_map<std::string, Liveness>
 DeadCodeAnalyzer::getResults() const {
-  // Alive sets hold usrs; results are keyed by DISPLAY name (the shape
-  // consumers query by). When overloads share a display name the merged
-  // entry takes the most-alive verdict — the by-name union view; PR C's
-  // usr-carrying tool responses expose the per-overload split.
   std::unordered_map<std::string, Liveness> results;
-
-  auto rank = [](Liveness l) {
-    return l == Liveness::Alive ? 2
-           : l == Liveness::OptimisticallyAlive ? 1
-                                                : 0;
-  };
-
-  for (const auto *node : graph_.allNodes()) {
-    Liveness liveness = Liveness::Dead;
-    if (pessimisticAlive_.count(node->usr))
-      liveness = Liveness::Alive;
-    else if (optimisticAlive_.count(node->usr))
-      liveness = Liveness::OptimisticallyAlive;
-
-    auto [it, inserted] = results.emplace(node->qualifiedName, liveness);
-    if (!inserted && rank(liveness) > rank(it->second))
-      it->second = liveness;
-  }
-
+  const std::vector<NameVerdict> verdicts = getNameVerdicts();
+  results.reserve(verdicts.size());
+  for (const NameVerdict &v : verdicts)
+    results.emplace(*v.name, v.liveness);
   return results;
 }
 
@@ -238,35 +242,33 @@ bool isSystemPath(llvm::StringRef path) {
 
 std::vector<Diagnostic> DeadCodeAnalyzer::getDiagnostics() const {
   std::vector<Diagnostic> diags;
-  auto results = getResults();
 
-  for (const auto &kv : results) {
-    const auto *node = graph_.findNode(kv.first);
-    if (!node)
-      continue;
+  for (const NameVerdict &verdict : getNameVerdicts()) {
+    const CallGraphNode *node = verdict.node;
+    const std::string &name = *verdict.name;
 
     // Skip system/library functions (a standard-library instantiation
     // reached only from dead code is the user's dead code, reported there).
     if (node->file.find("<") == 0 || isSystemPath(node->file))
       continue;
 
-    if (kv.second == Liveness::Dead) {
+    if (verdict.liveness == Liveness::Dead) {
       Diagnostic diag;
       diag.kind = Diagnostic::DeadCode_Pessimistic;
       diag.callLocation =
           node->file + ":" + std::to_string(node->line);
-      diag.resolvedDecl = kv.first;
-      diag.message = "Dead code: " + kv.first +
+      diag.resolvedDecl = name;
+      diag.message = "Dead code: " + name +
                      " is not reachable from any entry point.";
       diags.push_back(std::move(diag));
-    } else if (kv.second == Liveness::OptimisticallyAlive) {
+    } else if (verdict.liveness == Liveness::OptimisticallyAlive) {
       Diagnostic diag;
       diag.kind = Diagnostic::DeadCode_Optimistic;
       diag.callLocation =
           node->file + ":" + std::to_string(node->line);
-      diag.resolvedDecl = kv.first;
+      diag.resolvedDecl = name;
       diag.message =
-          "Possibly dead code: " + kv.first +
+          "Possibly dead code: " + name +
           " is only reachable through plausible (not proven) call paths.";
       diags.push_back(std::move(diag));
     }

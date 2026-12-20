@@ -1371,3 +1371,55 @@ TEST_CASE("a node's contributor list is taken as a set whatever its order",
   CHECK(loaded->graph.findNode("sharedInline") == nullptr);
   std::remove(path.c_str());
 }
+
+TEST_CASE("a second node record for one usr is refused", "[snapshot]") {
+  // The writer emits one record per usr, and the by-name index is built
+  // on that. A file repeating a record (resealed, so the checksums pass)
+  // does not load in either mode.
+  CallGraph g;
+  CallGraphNode node;
+  node.qualifiedName = "onlyNode";
+  node.file = "/src/ZZduplicate.h";
+  node.line = 3;
+  g.addNode(node, "/src/a.cpp");
+  auto path = tempSnapshotPath("duplicate-node");
+  REQUIRE(SnapshotIO::save(path, g, ControlFlowIndex(), SnapshotMeta()));
+  std::string bytes;
+  {
+    std::ifstream in(path, std::ios::binary);
+    bytes.assign((std::istreambuf_iterator<char>(in)),
+                 std::istreambuf_iterator<char>());
+  }
+  // The one node record: usr id, display id, file (length-prefixed), line,
+  // flags, the empty class, one contributor. The node count precedes it.
+  const std::string file = "/src/ZZduplicate.h";
+  const size_t fileAt = bytes.find(file);
+  REQUIRE(fileAt != std::string::npos);
+  const size_t recordAt = fileAt - 4 - 8;
+  const size_t recordBytes = 8 + 4 + file.size() + 4 + 1 + 4 + 4 + 4;
+  const size_t countAt = recordAt - 4;
+  REQUIRE(bytes.compare(countAt, 4, std::string("\x01\0\0\0", 4)) == 0);
+  const std::string record = bytes.substr(recordAt, recordBytes);
+  bytes.insert(recordAt + recordBytes, record);
+  bytes[countAt] = 2;
+  // The graph section (table entry 1) grew; the sections behind it moved.
+  const size_t graphEntry = testing::snapshotTableEntryAt(1);
+  testing::snapshotPutU64At(
+      bytes, graphEntry + 9,
+      testing::snapshotU64At(bytes, graphEntry + 9) + recordBytes);
+  for (size_t i = 2; i < testing::kSnapshotSections; ++i) {
+    const size_t entry = testing::snapshotTableEntryAt(i);
+    testing::snapshotPutU64At(
+        bytes, entry + 1,
+        testing::snapshotU64At(bytes, entry + 1) + recordBytes);
+  }
+  testing::resealSnapshot(bytes);
+  std::ofstream(path, std::ios::binary | std::ios::trunc) << bytes;
+
+  for (LoadMode mode : {LoadMode::Mutable, LoadMode::ReadOnly}) {
+    SnapshotLoadStats stats;
+    CHECK_FALSE(SnapshotIO::load(path, &stats, mode));
+    CHECK(stats.error.find("graph") != std::string::npos);
+  }
+  std::remove(path.c_str());
+}

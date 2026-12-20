@@ -637,31 +637,59 @@ std::optional<CallSiteContext>
 ControlFlowIndex::contextForEdge(const std::string &callSite,
                                  const std::string &callerUsr,
                                  const std::string &calleeUsr) const {
-  auto contexts = contextsAtSite(callSite);
-  std::vector<CallSiteContext> mine;
-  for (auto &ctx : contexts) {
-    if (ctx.callerUsr == callerUsr || ctx.callerName == callerUsr)
-      mine.push_back(std::move(ctx));
-  }
-  if (mine.empty())
+  // The caller is matched by usr or by display name, and both are stored
+  // strings: one id names every record of that caller. Stored strings are
+  // index text, so bytes that are not UTF-8 name none of them. The site's
+  // records are filtered on that id; a template's call site has a record
+  // per instantiation, so only the chosen one is materialized.
+  if (!isValidUtf8(callerUsr))
     return std::nullopt;
+  const auto callerId = findId(callerUsr);
+  if (!callerId)
+    return std::nullopt;
+  // kNoString when the index holds no such callee: no record's callee
+  // has that id.
+  SId hopCallee = kNoString;
+  if (isValidUtf8(calleeUsr))
+    if (const auto id = findId(calleeUsr))
+      hopCallee = *id;
   // Deterministic choice: prefer the hop's callee, then the smallest
   // callee usr, then the TU that recorded the context (two TUs can see
   // one header call site under different macro state), then the caller
-  // spelling. Never insertion order.
-  std::stable_sort(mine.begin(), mine.end(),
-                   [&](const CallSiteContext &a, const CallSiteContext &b) {
-                     const bool am = a.calleeUsr == calleeUsr;
-                     const bool bm = b.calleeUsr == calleeUsr;
-                     if (am != bm)
-                       return am;
-                     if (a.calleeUsr != b.calleeUsr)
-                       return a.calleeUsr < b.calleeUsr;
-                     if (a.tuPath != b.tuPath)
-                       return a.tuPath < b.tuPath;
-                     return a.callerName < b.callerName;
-                   });
-  return std::move(mine.front());
+  // spelling. Never insertion order: among equals the first stored wins.
+  const auto tuOf = [&](const StoredContext &se) {
+    return se.tuPath != kNoString ? stringOf(se.tuPath) : std::string();
+  };
+  const auto before = [&](const StoredContext &a, const StoredContext &b) {
+    const bool am = a.callee == hopCallee;
+    const bool bm = b.callee == hopCallee;
+    if (am != bm)
+      return am;
+    if (a.callee != b.callee) {
+      const std::string an = stringOf(a.callee), bn = stringOf(b.callee);
+      if (an != bn)
+        return an < bn;
+    }
+    if (a.tuPath != b.tuPath) {
+      const std::string at = tuOf(a), bt = tuOf(b);
+      if (at != bt)
+        return at < bt;
+    }
+    if (a.callerDisplay == b.callerDisplay)
+      return false;
+    return stringOf(a.callerDisplay) < stringOf(b.callerDisplay);
+  };
+  std::optional<StoredContext> best;
+  for (size_t pos : sitePositions(callSite)) {
+    const StoredContext se = storedAt(pos);
+    if (!se.live || (se.caller != *callerId && se.callerDisplay != *callerId))
+      continue;
+    if (!best || before(se, *best))
+      best = se;
+  }
+  if (!best)
+    return std::nullopt;
+  return materialize(*best);
 }
 
 std::vector<CallSiteContext>

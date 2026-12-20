@@ -24,6 +24,7 @@
 #include "Registry.h"
 #include "Schema.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/StringRef.h"
 
 #include <algorithm>
@@ -32,6 +33,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -419,61 +421,78 @@ handleGraphSummary(const llvm::json::Object & /*args*/,
       return it->second;
   }
   size_t totalEdges = 0;
-  std::unordered_map<Confidence, size_t> confHist;
-  std::unordered_map<EdgeKind, size_t> kindHist;
-  std::vector<std::pair<std::string, size_t>> callerFanout;
-  std::unordered_map<StringInterner::Id, size_t> calleeInDegreeById;
+  // Indexed by the enum value; a value past the table is not counted.
+  constexpr size_t kConfidenceSlots = 8;
+  constexpr size_t kKindSlots = 32;
+  size_t confHist[kConfidenceSlots] = {};
+  size_t kindHist[kKindSlots] = {};
+  using NameCount = std::pair<llvm::StringRef, size_t>;
+  std::vector<NameCount> callerFanout;
+  llvm::DenseMap<uint64_t, size_t> calleeInDegreeById;
 
-  const auto &interner = ctx.graph.interner();
-  for (auto *node : ctx.graph.allNodes()) {
-    // Per-node scan queries by exact usr id in EdgeRef space: two nodes
-    // sharing a display name are not double-counted, and no CallGraphEdge
-    // string copies are materialized per edge.
-    auto usrId = interner.find(node->usr);
-    if (!usrId)
-      continue;
-    auto edges = ctx.graph.calleeRefsOf(*usrId);
-    if (!edges.empty())
-      callerFanout.emplace_back(node->qualifiedName, edges.size());
-    for (const auto &e : edges) {
-      ++totalEdges;
-      ++confHist[e.confidence];
-      ++kindHist[e.kind];
-      ++calleeInDegreeById[e.callee];
-    }
-  }
+  // Per-node scan by exact usr id in EdgeRef space: two nodes sharing a
+  // display name are not double-counted, and no CallGraphEdge string
+  // copies are materialized per edge.
+  std::vector<CallGraph::EdgeRef> edges;
+  ctx.graph.forEachNode(
+      [&](StringInterner::Id usrId, const CallGraphNode &node) {
+        ctx.graph.calleeRefsOf(usrId, edges);
+        if (!edges.empty())
+          callerFanout.emplace_back(node.qualifiedName, edges.size());
+        for (const auto &e : edges) {
+          ++totalEdges;
+          if (static_cast<size_t>(e.confidence) < kConfidenceSlots)
+            ++confHist[static_cast<size_t>(e.confidence)];
+          if (static_cast<size_t>(e.kind) < kKindSlots)
+            ++kindHist[static_cast<size_t>(e.kind)];
+          ++calleeInDegreeById[e.callee];
+        }
+      });
 
-  std::unordered_map<std::string, size_t> calleeInDegree;
+  // Callees that share a display name are one entry. The names are the
+  // graph's own strings, so the views stay valid.
+  std::unordered_map<std::string_view, size_t> calleeInDegree;
   calleeInDegree.reserve(calleeInDegreeById.size());
   for (const auto &[calleeId, count] : calleeInDegreeById)
-    calleeInDegree[ctx.graph.displayNameOf(calleeId)] += count;
+    calleeInDegree[ctx.graph.displayNameOf(
+        static_cast<StringInterner::Id>(calleeId))] += count;
+  std::vector<NameCount> calleeInVec;
+  calleeInVec.reserve(calleeInDegree.size());
+  for (const auto &[name, count] : calleeInDegree)
+    calleeInVec.emplace_back(llvm::StringRef(name.data(), name.size()), count);
 
-  auto topN = [](std::vector<std::pair<std::string, size_t>> v,
-                 size_t n) -> llvm::json::Array {
+  auto topN = [](std::vector<NameCount> v, size_t n) -> llvm::json::Array {
     // Count descending, then name: ties must not depend on map order
     // (cold and warm-refreshed indexes iterate differently).
-    std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) {
+    const auto before = [](const NameCount &a, const NameCount &b) {
       return a.second != b.second ? a.second > b.second : a.first < b.first;
-    });
-    if (v.size() > n)
+    };
+    if (v.size() > n) {
+      std::partial_sort(v.begin(), v.begin() + n, v.end(), before);
       v.resize(n);
+    } else {
+      std::sort(v.begin(), v.end(), before);
+    }
     llvm::json::Array out;
     for (auto &p : v) {
       llvm::json::Object e;
-      e["qualifiedName"] = p.first;
+      // An owned copy: a json::Value built from a StringRef borrows it,
+      // and the payload (and its cached copy) must not point into the
+      // graph.
+      e["qualifiedName"] = p.first.str();
       e["count"] = static_cast<int64_t>(p.second);
       out.push_back(llvm::json::Value(std::move(e)));
     }
     return out;
   };
 
-  std::vector<std::pair<std::string, size_t>> calleeInVec(
-      calleeInDegree.begin(), calleeInDegree.end());
-
+  const auto countOf = [&](Confidence c) {
+    return static_cast<int64_t>(confHist[static_cast<size_t>(c)]);
+  };
   llvm::json::Object conf;
-  conf["Proven"] = static_cast<int64_t>(confHist[Confidence::Proven]);
-  conf["Plausible"] = static_cast<int64_t>(confHist[Confidence::Plausible]);
-  conf["Unknown"] = static_cast<int64_t>(confHist[Confidence::Unknown]);
+  conf["Proven"] = countOf(Confidence::Proven);
+  conf["Plausible"] = countOf(Confidence::Plausible);
+  conf["Unknown"] = countOf(Confidence::Unknown);
 
   llvm::json::Object kinds;
   for (auto kind :
@@ -482,7 +501,8 @@ handleGraphSummary(const llvm::json::Object & /*args*/,
         EdgeKind::DestructorCall, EdgeKind::OperatorCall,
         EdgeKind::TemplateInstantiation, EdgeKind::LambdaCall,
         EdgeKind::ThreadEntry}) {
-    kinds[edgeKindToString(kind)] = static_cast<int64_t>(kindHist[kind]);
+    kinds[edgeKindToString(kind)] =
+        static_cast<int64_t>(kindHist[static_cast<size_t>(kind)]);
   }
 
   llvm::json::Object obj;
@@ -521,20 +541,23 @@ handleListCallbackSites(const llvm::json::Object &args,
     siteLimit = static_cast<size_t>(*sl);
   }
 
-  // Group callback-like edges by calleeName (copies — calleesOf returns a
-  // temporary vector per node).
+  // Group callback-like edges by callee display name. The scan reads
+  // every node's edge references and resolves strings only for the edges
+  // it keeps.
   std::map<std::string, std::vector<CallGraphEdge>> byTarget;
-  for (auto *node : ctx.graph.allNodes()) {
-    for (const auto &e : ctx.graph.calleesOf(node->usr)) {
-      if (e.kind != EdgeKind::FunctionPointer &&
-          e.kind != EdgeKind::LambdaCall)
+  std::vector<CallGraph::EdgeRef> refs;
+  ctx.graph.forEachNode([&](StringInterner::Id usrId, const CallGraphNode &) {
+    ctx.graph.calleeRefsOf(usrId, refs);
+    for (const CallGraph::EdgeRef &ref : refs) {
+      if (ref.kind != EdgeKind::FunctionPointer &&
+          ref.kind != EdgeKind::LambdaCall)
         continue;
-      if (targetFilter && !llvm::StringRef(e.calleeName)
-                               .starts_with(*targetFilter))
+      const std::string &target = ctx.graph.displayNameOf(ref.callee);
+      if (targetFilter && !llvm::StringRef(target).starts_with(*targetFilter))
         continue;
-      byTarget[e.calleeName].push_back(e);
+      byTarget[target].push_back(ctx.graph.edgeOf(ref));
     }
-  }
+  });
 
   // Targets are in name order (std::map); the page is a window of them.
   const size_t total = byTarget.size();
@@ -608,15 +631,17 @@ handleListConcurrencyEntryPoints(const llvm::json::Object &args,
     return usageError(*err);
 
   std::vector<CallGraphEdge> spawns;
-  for (auto *node : ctx.graph.allNodes()) {
-    for (const auto &e : ctx.graph.calleesOf(node->usr)) {
-      if (e.kind != EdgeKind::ThreadEntry)
+  std::vector<CallGraph::EdgeRef> refs;
+  ctx.graph.forEachNode([&](StringInterner::Id usrId, const CallGraphNode &) {
+    ctx.graph.calleeRefsOf(usrId, refs);
+    for (const CallGraph::EdgeRef &ref : refs) {
+      if (ref.kind != EdgeKind::ThreadEntry)
         continue;
-      if (!ctxFilter.empty() && !ctxFilter.count(e.execContext))
+      if (!ctxFilter.empty() && !ctxFilter.count(ref.execContext))
         continue;
-      spawns.push_back(e);
+      spawns.push_back(ctx.graph.edgeOf(ref));
     }
-  }
+  });
   // Canonical edge order (spawner usr, target usr, call site, ...): the
   // node walk above is a hash-map walk.
   sortEdgesCanonically(spawns);

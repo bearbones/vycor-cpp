@@ -1119,14 +1119,14 @@ std::optional<SnapshotData> SnapshotIO::load(const std::string &path,
         node.usr = g.interner_.resolve(nameId);
         node.qualifiedName = g.interner_.resolve(displayId);
         // Rebuild the disambiguation index (no extra serialization
-        // needed). A usr's first record installs its node, and the usr
-        // cannot be in the name's list before that; only a second record
-        // for the same usr (the writer emits none) has to search the list.
-        const bool installed = g.nodes_.emplace(nameId, std::move(node)).second;
-        auto &candidates = g.byName_[displayId];
-        if (installed || std::find(candidates.begin(), candidates.end(),
-                                   nameId) == candidates.end())
-          candidates.push_back(nameId);
+        // needed): a usr is listed under its node's display name and
+        // nowhere else, which the by-name queries rely on. The writer
+        // emits one record per usr, so a second one is damage.
+        if (!g.nodes_.emplace(nameId, std::move(node)).second) {
+          r.ok = false;
+          break;
+        }
+        g.byName_[displayId].push_back(nameId);
         if (!mutableLoad) {
           r.skip(uint64_t(contribCount) * 4);
           continue;
