@@ -18,7 +18,10 @@
 #include "vycor/callgraph/AtomicFile.h"
 #include "vycor/callgraph/Utf8.h"
 
+#include "llvm/Support/Compiler.h"
+#include "llvm/Support/Endian.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MemAlloc.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Support/xxhash.h"
@@ -26,6 +29,8 @@
 #include <algorithm>
 #include <cassert>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <numeric>
 #include <unordered_map>
 #include <unordered_set>
@@ -46,24 +51,70 @@ constexpr char kMagic[4] = {'V', 'Y', 'C', 'S'};
 // ----------------------------------------------------------------------------
 
 // ----------------------------------------------------------------------------
-// Little-endian emit helpers (into a std::string buffer)
+// Little-endian emit helpers
 // ----------------------------------------------------------------------------
 
-void putU8(std::string &out, uint8_t v) { out.push_back(static_cast<char>(v)); }
+/// Append-only output buffer of one section (or the header). Emission
+/// writes through an inline capacity check into raw storage; growth is
+/// geometric and leaves the new bytes uninitialized.
+class ByteSink {
+public:
+  ByteSink() = default;
+  ByteSink(const ByteSink &) = delete;
+  ByteSink &operator=(const ByteSink &) = delete;
+  ~ByteSink() { std::free(data_); }
 
-void putU32(std::string &out, uint32_t v) {
-  for (int i = 0; i < 4; ++i)
-    out.push_back(static_cast<char>((v >> (8 * i)) & 0xFF));
+  [[nodiscard]] size_t size() const noexcept { return size_; }
+  [[nodiscard]] const char *data() const noexcept { return data_; }
+  [[nodiscard]] char *data() noexcept { return data_; }
+
+  /// Make room for `n` more bytes, so the appends that follow do not
+  /// regrow the buffer.
+  void reserve(size_t n) {
+    if (capacity_ - size_ < n)
+      grow(n);
+  }
+
+  /// `n` uninitialized bytes at the end, for the caller to fill.
+  char *extend(size_t n) {
+    if (LLVM_UNLIKELY(capacity_ - size_ < n))
+      grow(n);
+    char *p = data_ + size_;
+    size_ += n;
+    return p;
+  }
+
+  void append(const char *p, size_t n) {
+    if (n != 0)
+      std::memcpy(extend(n), p, n);
+  }
+
+private:
+  void grow(size_t n) {
+    const size_t wanted = std::max<size_t>(
+        {size_ + n, capacity_ + capacity_ / 2, size_t(4096)});
+    data_ = static_cast<char *>(llvm::safe_realloc(data_, wanted));
+    capacity_ = wanted;
+  }
+
+  char *data_ = nullptr;
+  size_t size_ = 0;
+  size_t capacity_ = 0;
+};
+
+void putU8(ByteSink &out, uint8_t v) { *out.extend(1) = static_cast<char>(v); }
+
+void putU32(ByteSink &out, uint32_t v) {
+  llvm::support::endian::write32le(out.extend(4), v);
 }
 
-void putU64(std::string &out, uint64_t v) {
-  for (int i = 0; i < 8; ++i)
-    out.push_back(static_cast<char>((v >> (8 * i)) & 0xFF));
+void putU64(ByteSink &out, uint64_t v) {
+  llvm::support::endian::write64le(out.extend(8), v);
 }
 
-void putLenStr(std::string &out, const std::string &s) {
+void putLenStr(ByteSink &out, const std::string &s) {
   putU32(out, static_cast<uint32_t>(s.size()));
-  out.append(s);
+  out.append(s.data(), s.size());
 }
 
 // ----------------------------------------------------------------------------
@@ -153,7 +204,7 @@ struct Reader {
 // Section emitters
 // ----------------------------------------------------------------------------
 
-void emitChannelTypeSpec(std::string &out, const ChannelTypeSpec &spec) {
+void emitChannelTypeSpec(ByteSink &out, const ChannelTypeSpec &spec) {
   putLenStr(out, spec.qualifiedTypeName);
   putU32(out, static_cast<uint32_t>(spec.produceMethods.size()));
   for (const auto &m : spec.produceMethods)
@@ -177,7 +228,7 @@ ChannelTypeSpec readChannelTypeSpec(Reader &r) {
   return spec;
 }
 
-void emitMeta(std::string &out, const SnapshotMeta &meta) {
+void emitMeta(ByteSink &out, const SnapshotMeta &meta) {
   putU32(out, static_cast<uint32_t>(meta.collapsePaths.size()));
   for (const auto &s : meta.collapsePaths)
     putLenStr(out, s);
@@ -298,7 +349,7 @@ constexpr uint8_t kChannelsKind = 3;
 constexpr uint8_t kReferencesKind = 4;
 constexpr uint32_t kSectionKinds = 5;
 
-void emitInternerTable(std::string &out, const StringInterner &interner) {
+void emitInternerTable(ByteSink &out, const StringInterner &interner) {
   putU32(out, static_cast<uint32_t>(interner.size()));
   interner.forEachString([&](const std::string &s) { putLenStr(out, s); });
 }
@@ -454,7 +505,7 @@ bool SnapshotIO::save(const std::string &path, const CallGraph &graph,
     return false;
   }
   // One buffer per v8 section, concatenated behind the header below.
-  std::string sections[kSectionKinds];
+  ByteSink sections[kSectionKinds];
 
   emitMeta(sections[kMetaKind], meta);
 
@@ -465,7 +516,7 @@ bool SnapshotIO::save(const std::string &path, const CallGraph &graph,
     // lock too, so the interner cannot grow between the table emit and the
     // record emits below.
     std::lock_guard<std::mutex> lock(graph.mutex_);
-    std::string &data = sections[kGraphKind];
+    ByteSink &data = sections[kGraphKind];
 
     emitInternerTable(data, graph.interner_);
 
@@ -474,13 +525,14 @@ bool SnapshotIO::save(const std::string &path, const CallGraph &graph,
     // byName_ index is rebuilt from the pairs. Contributor TU sets are raw
     // ids; nodeContributors_/tuNodes_ are rebuilt from them on load.
     putU32(data, static_cast<uint32_t>(graph.nodes_.size()));
-    std::vector<SId> nodeIds;
-    nodeIds.reserve(graph.nodes_.size());
-    for (const auto &[nameId, _] : graph.nodes_)
-      nodeIds.push_back(nameId);
-    std::sort(nodeIds.begin(), nodeIds.end());
-    for (SId nameId : nodeIds) {
-      const auto &node = graph.nodes_.at(nameId);
+    std::vector<std::pair<SId, const CallGraphNode *>> nodesById;
+    nodesById.reserve(graph.nodes_.size());
+    for (const auto &[nameId, node] : graph.nodes_)
+      nodesById.emplace_back(nameId, &node);
+    std::sort(nodesById.begin(), nodesById.end(),
+              [](const auto &a, const auto &b) { return a.first < b.first; });
+    for (const auto &[nameId, nodePtr] : nodesById) {
+      const CallGraphNode &node = *nodePtr;
       putU32(data, nameId);
       // addNode interns every display name, so the lookup cannot miss.
       auto displayId = graph.interner_.find(node.qualifiedName);
@@ -504,13 +556,28 @@ bool SnapshotIO::save(const std::string &path, const CallGraph &graph,
     // Invert tuEdges_ once: edge index -> contributor TU ids (an edge can
     // be registered by several TUs once dedup merges identical edges; a TU
     // may legitimately appear twice — refs counts registrations).
-    std::unordered_map<size_t, std::vector<uint32_t>> edgeTus;
+    // Flat: edge i's TU ids are edgeTus[edgeTuStart[i] .. edgeTuStart[i+1]),
+    // ascending.
+    const size_t edgeSlots = graph.edges_.size();
+    std::vector<uint32_t> edgeTuStart(edgeSlots + 1, 0);
     for (const auto &[tuId, idxs] : graph.tuEdges_)
       for (size_t idx : idxs)
         if (graph.edges_[idx].refs != 0)
-          edgeTus[idx].push_back(tuId);
-    for (auto &[idx, tus] : edgeTus)
-      std::sort(tus.begin(), tus.end());
+          ++edgeTuStart[idx + 1];
+    for (size_t i = 0; i < edgeSlots; ++i)
+      edgeTuStart[i + 1] += edgeTuStart[i];
+    std::vector<uint32_t> edgeTus(edgeTuStart[edgeSlots]);
+    {
+      std::vector<uint32_t> fill(edgeTuStart.begin(), edgeTuStart.end() - 1);
+      for (const auto &[tuId, idxs] : graph.tuEdges_)
+        for (size_t idx : idxs)
+          if (graph.edges_[idx].refs != 0)
+            edgeTus[fill[idx]++] = tuId;
+    }
+    for (size_t i = 0; i < edgeSlots; ++i)
+      if (edgeTuStart[i + 1] - edgeTuStart[i] > 1)
+        std::sort(edgeTus.begin() + edgeTuStart[i],
+                  edgeTus.begin() + edgeTuStart[i + 1]);
 
     // Live edges only (tombstones are dropped; the loaded graph comes back
     // pre-compacted). refs is preserved verbatim: it can exceed the
@@ -520,22 +587,22 @@ bool SnapshotIO::save(const std::string &path, const CallGraph &graph,
       const auto &se = graph.edges_[i];
       if (se.refs == 0)
         continue;
-      putU32(data, se.caller);
-      putU32(data, se.callee);
-      putU32(data, se.callSite);
-      putU8(data, static_cast<uint8_t>(se.kind));
-      putU8(data, static_cast<uint8_t>(se.confidence));
-      putU8(data, static_cast<uint8_t>(se.execContext));
-      putU32(data, se.indirectionDepth);
-      putU32(data, se.refs);
-      auto tit = edgeTus.find(i);
-      if (tit == edgeTus.end()) {
-        putU32(data, 0);
-      } else {
-        putU32(data, static_cast<uint32_t>(tit->second.size()));
-        for (uint32_t tuId : tit->second)
-          putU32(data, tuId);
-      }
+      using llvm::support::endian::write32le;
+      const uint32_t tuBegin = edgeTuStart[i];
+      const uint32_t tuEnd = edgeTuStart[i + 1];
+      char *p = data.extend(27 + size_t(tuEnd - tuBegin) * 4);
+      write32le(p, se.caller);
+      write32le(p + 4, se.callee);
+      write32le(p + 8, se.callSite);
+      p[12] = static_cast<char>(se.kind);
+      p[13] = static_cast<char>(se.confidence);
+      p[14] = static_cast<char>(se.execContext);
+      write32le(p + 15, se.indirectionDepth);
+      write32le(p + 19, se.refs);
+      write32le(p + 23, tuEnd - tuBegin);
+      p += 27;
+      for (uint32_t t = tuBegin; t < tuEnd; ++t, p += 4)
+        write32le(p, edgeTus[t]);
     }
 
     // Relationship maps as flat raw-id (a, b) pairs. Reverse maps
@@ -588,7 +655,7 @@ bool SnapshotIO::save(const std::string &path, const CallGraph &graph,
   // raw-id records.
   {
     std::lock_guard<std::mutex> lock(cfIndex.mutex_);
-    std::string &data = sections[kControlFlowKind];
+    ByteSink &data = sections[kControlFlowKind];
 
     // v12: the interner table is length-prefixed so a mapped load can
     // step over it, and each entry's offset (relative to the first
@@ -608,13 +675,9 @@ bool SnapshotIO::save(const std::string &path, const CallGraph &graph,
       strings.push_back(&s);
       putLenStr(data, s);
     });
-    {
-      const uint32_t tableBytes =
-          static_cast<uint32_t>(data.size() - tableStart);
-      for (int i = 0; i < 4; ++i)
-        data[tableBytesAt + i] =
-            static_cast<char>((tableBytes >> (8 * i)) & 0xff);
-    }
+    llvm::support::endian::write32le(
+        data.data() + tableBytesAt,
+        static_cast<uint32_t>(data.size() - tableStart));
 
     // Scope/guard tables hold plain strings (never interned); they are
     // small, so inline strings are fine. Entry 0 (the seeded empty set) is
@@ -689,46 +752,57 @@ bool SnapshotIO::save(const std::string &path, const CallGraph &graph,
         live, [&](uint32_t i) { return cfIndex.contexts_[i].site; });
     const uint32_t count = static_cast<uint32_t>(order.size());
     putU32(data, count);
-    for (uint32_t i : order) {
-      const auto &se = cfIndex.contexts_[i];
-      putU32(data, se.caller);
-      putU32(data, se.callee);
-      putU32(data, se.callerDisplay);
-      putU32(data, se.calleeDisplay);
-      putU32(data, se.site);
-      putU32(data, se.tuPath);
-      putU32(data, se.scopeSet);
-      putU32(data, se.guardSet);
-      putU32(data, se.raiiSet);
-      putU8(data, static_cast<uint8_t>(se.callerNoexcept));
-      putU8(data, se.insideCatchBlock ? 1 : 0);
+    // The fixed-width tail of the section: the records, then the id
+    // arrays (string offsets, sorted ids, two position orders, and two
+    // display orders of at most `count` entries behind their counts).
+    data.reserve(size_t(count) * ControlFlowIndex::kRecordBytes +
+                 (size_t(idCount) * 2 + size_t(count) * 4 + 2) * 4);
+    {
+      using llvm::support::endian::write32le;
+      char *p = data.extend(size_t(count) * ControlFlowIndex::kRecordBytes);
+      for (uint32_t i : order) {
+        const auto &se = cfIndex.contexts_[i];
+        write32le(p, se.caller);
+        write32le(p + 4, se.callee);
+        write32le(p + 8, se.callerDisplay);
+        write32le(p + 12, se.calleeDisplay);
+        write32le(p + 16, se.site);
+        write32le(p + 20, se.tuPath);
+        write32le(p + 24, se.scopeSet);
+        write32le(p + 28, se.guardSet);
+        write32le(p + 32, se.raiiSet);
+        p[36] = static_cast<char>(se.callerNoexcept);
+        p[37] = se.insideCatchBlock ? 1 : 0;
+        p += ControlFlowIndex::kRecordBytes;
+      }
     }
+    auto putU32s = [&](const std::vector<uint32_t> &values) {
+      char *p = data.extend(values.size() * 4);
+      for (uint32_t v : values) {
+        llvm::support::endian::write32le(p, v);
+        p += 4;
+      }
+    };
 
     // The lookup arrays a mapped load reads in place (a mutable load
     // skips them): string offsets, ids in string order, then record
     // positions by caller and by callee — every record under its usr
     // id, and the records whose display id differs under that too.
-    for (uint32_t off : stringOffsets)
-      putU32(data, off);
+    putU32s(stringOffsets);
     std::vector<uint32_t> ids(strings.size());
     std::iota(ids.begin(), ids.end(), 0u);
     std::sort(ids.begin(), ids.end(), [&](uint32_t a, uint32_t b) {
       return *strings[a] < *strings[b];
     });
-    for (uint32_t id : ids)
-      putU32(data, id);
+    putU32s(ids);
     using Stored = ControlFlowIndex::StoredContext;
     auto recordAt = [&](uint32_t p) -> const Stored & {
       return cfIndex.contexts_[order[p]];
     };
     std::vector<uint32_t> positions(count);
     std::iota(positions.begin(), positions.end(), 0u);
-    for (uint32_t p :
-         orderBy(positions, [&](uint32_t p) { return recordAt(p).caller; }))
-      putU32(data, p);
-    for (uint32_t p :
-         orderBy(positions, [&](uint32_t p) { return recordAt(p).callee; }))
-      putU32(data, p);
+    putU32s(orderBy(positions, [&](uint32_t p) { return recordAt(p).caller; }));
+    putU32s(orderBy(positions, [&](uint32_t p) { return recordAt(p).callee; }));
     auto displayOrder = [&](auto differs, auto keyOf) {
       std::vector<uint32_t> subset;
       for (uint32_t p = 0; p < count; ++p)
@@ -740,14 +814,12 @@ bool SnapshotIO::save(const std::string &path, const CallGraph &graph,
         [](const Stored &se) { return se.callerDisplay != se.caller; },
         [&](uint32_t p) { return recordAt(p).callerDisplay; });
     putU32(data, static_cast<uint32_t>(callerDisplays.size()));
-    for (uint32_t p : callerDisplays)
-      putU32(data, p);
+    putU32s(callerDisplays);
     auto calleeDisplays = displayOrder(
         [](const Stored &se) { return se.calleeDisplay != se.callee; },
         [&](uint32_t p) { return recordAt(p).calleeDisplay; });
     putU32(data, static_cast<uint32_t>(calleeDisplays.size()));
-    for (uint32_t p : calleeDisplays)
-      putU32(data, p);
+    putU32s(calleeDisplays);
   }
 
   // Channel index (v7): not interner-backed by design (ChannelIndex.h), so
@@ -758,7 +830,7 @@ bool SnapshotIO::save(const std::string &path, const CallGraph &graph,
   // correctly across several contributing TUs after a warm start.
   {
     std::lock_guard<std::mutex> lock(channels.mutex_);
-    std::string &data = sections[kChannelsKind];
+    ByteSink &data = sections[kChannelsKind];
 
     std::unordered_map<size_t, std::vector<std::string>> siteTus;
     for (const auto &[tuPath, idxs] : channels.byTu_)
@@ -801,13 +873,18 @@ bool SnapshotIO::save(const std::string &path, const CallGraph &graph,
 
   // References: the index writes itself (canonical bytes; the layout is
   // documented in ReferenceIndex.cpp).
-  references.encode(sections[kReferencesKind]);
+  std::string referenceBytes;
+  references.encode(referenceBytes);
+  llvm::StringRef payloads[kSectionKinds];
+  for (uint32_t kind = 0; kind < kSectionKinds; ++kind)
+    payloads[kind] = llvm::StringRef(sections[kind].data(), sections[kind].size());
+  payloads[kReferencesKind] = referenceBytes;
 
   // Assemble the file: header (version, summary counts, section table
   // with a checksum per section, header checksum), then the sections.
   // Published atomically (unique temp file, fsync, rename): a crash or a
   // concurrent writer never leaves a torn or mixed index.
-  std::string header;
+  ByteSink header;
   header.append(kMagic, 4);
   putU32(header, kFormatVersion);
   putU64(header, graph.nodeCount());
@@ -821,18 +898,18 @@ bool SnapshotIO::save(const std::string &path, const CallGraph &graph,
   for (uint32_t kind = 0; kind < kSectionKinds; ++kind) {
     putU8(header, static_cast<uint8_t>(kind));
     putU64(header, offset);
-    putU64(header, sections[kind].size());
-    putU64(header, checksumOf(sections[kind].data(), sections[kind].size()));
-    offset += sections[kind].size();
+    putU64(header, payloads[kind].size());
+    putU64(header, checksumOf(payloads[kind].data(), payloads[kind].size()));
+    offset += payloads[kind].size();
   }
   putU64(header, checksumOf(header.data(), header.size()));
   assert(header.size() == kHeaderBytes);
   return writeFileAtomically(
       path,
       [&](llvm::raw_ostream &os) {
-        os << header;
-        for (const auto &section : sections)
-          os << section;
+        os.write(header.data(), header.size());
+        for (const llvm::StringRef payload : payloads)
+          os.write(payload.data(), payload.size());
       },
       error, durable);
 }

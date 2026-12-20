@@ -984,11 +984,14 @@ std::vector<ReferenceInfo> ReferenceIndex::allReferences() const {
 namespace {
 
 void putVarint(std::string &out, uint64_t v) {
+  char bytes[10];
+  size_t n = 0;
   while (v >= 0x80) {
-    out.push_back(static_cast<char>(v | 0x80));
+    bytes[n++] = static_cast<char>(v | 0x80);
     v >>= 7;
   }
-  out.push_back(static_cast<char>(v));
+  bytes[n++] = static_cast<char>(v);
+  out.append(bytes, n);
 }
 
 constexpr uint64_t kStringExpansion = 64;
