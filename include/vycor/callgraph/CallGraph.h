@@ -240,6 +240,40 @@ public:
       fn(entry.first, entry.second);
   }
   //   fn(const EdgeRef &edge)
+  /// The public edge record of a reference: both display names, both usrs
+  /// and the call-site spelling resolved to strings. What calleesOf and
+  /// callersOf return per edge; a scan that keeps few edges filters the
+  /// references and resolves only what it keeps.
+  [[nodiscard]] CallGraphEdge edgeOf(const EdgeRef &ref) const {
+    return materialize(ref);
+  }
+
+  /// Visit every display name a registered node carries:
+  /// fn(const std::string &name, const CallGraphNode &node,
+  ///    llvm::ArrayRef<StringInterner::Id> usrIds).
+  /// `node` is the one findNode(name) returns (the node whose usr is the
+  /// name itself when there is one, else the smallest usr among the
+  /// carriers); `usrIds` are the carriers. Unordered.
+  template <typename Fn> void forEachDisplayName(Fn &&fn) const {
+    for (const auto &entry : byName_) {
+      const llvm::SmallVector<SId, 1> &usrIds = entry.second;
+      const CallGraphNode *node = nullptr;
+      auto exact = nodes_.find(static_cast<SId>(entry.first));
+      if (exact != nodes_.end()) {
+        node = &exact->second;
+      } else {
+        for (SId usrId : usrIds) {
+          auto it = nodes_.find(usrId);
+          if (it != nodes_.end() && (!node || it->second.usr < node->usr))
+            node = &it->second;
+        }
+      }
+      if (node)
+        fn(interner_.resolve(static_cast<SId>(entry.first)), *node,
+           llvm::ArrayRef<SId>(usrIds));
+    }
+  }
+
   template <typename Fn> void forEachStoredEdge(Fn &&fn) const {
     for (const StoredEdge &se : edges_)
       if (se.refs != 0)

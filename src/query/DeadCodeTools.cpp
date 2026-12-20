@@ -109,8 +109,10 @@ static llvm::json::Value handleAnalyzeDeadCode(const llvm::json::Object &args,
       return it->second;
   }
 
-  using LivenessMap = std::unordered_map<std::string, Liveness>;
-  std::shared_ptr<const LivenessMap> resultsPtr;
+  // One verdict per display name, with the node its metadata comes from
+  // (pointers into ctx.graph, which outlives the cache).
+  using Verdicts = std::vector<DeadCodeAnalyzer::NameVerdict>;
+  std::shared_ptr<const Verdicts> resultsPtr;
   std::string cacheKey;
   if (ctx.cache) {
     cacheKey = "dead_code|";
@@ -121,19 +123,19 @@ static llvm::json::Value handleAnalyzeDeadCode(const llvm::json::Object &args,
     }
     auto it = ctx.cache->objects.find(cacheKey);
     if (it != ctx.cache->objects.end())
-      resultsPtr = std::static_pointer_cast<const LivenessMap>(it->second);
+      resultsPtr = std::static_pointer_cast<const Verdicts>(it->second);
   }
   if (!resultsPtr) {
     DeadCodeAnalyzer analyzer(ctx.graph, entryPoints);
     analyzer.analyzePessimistic();
     if (includeOptimistic)
       analyzer.analyzeOptimistic();
-    auto computed = std::make_shared<LivenessMap>(analyzer.getResults());
+    auto computed = std::make_shared<Verdicts>(analyzer.getNameVerdicts());
     if (ctx.cache)
       ctx.cache->objects[cacheKey] = computed;
     resultsPtr = std::move(computed);
   }
-  const LivenessMap &results = *resultsPtr;
+  const Verdicts &results = *resultsPtr;
 
   // Counts of all categories, computed before filtering — aliveCount and
   // optimisticallyAliveCount are meta-stats, not affected by the dead-list
@@ -186,21 +188,21 @@ static llvm::json::Value handleAnalyzeDeadCode(const llvm::json::Object &args,
   };
 
   std::vector<Entry> optimisticAll, deadAll;
-  for (auto &kv : results) {
-    auto *node = ctx.graph.findNode(kv.first);
+  for (const DeadCodeAnalyzer::NameVerdict &verdict : results) {
+    const CallGraphNode *node = verdict.node;
     Entry e{node ? llvm::StringRef(node->file) : llvm::StringRef(),
-            node ? node->line : 0u, &kv.first, node};
-    switch (kv.second) {
+            node ? node->line : 0u, verdict.name, node};
+    switch (verdict.liveness) {
     case Liveness::Alive:
       ++aliveCount;
       break;
     case Liveness::OptimisticallyAlive:
       ++optimisticCount;
-      if (passesFilter(node, kv.first))
+      if (passesFilter(node, *verdict.name))
         optimisticAll.push_back(e);
       break;
     case Liveness::Dead:
-      if (passesFilter(node, kv.first))
+      if (passesFilter(node, *verdict.name))
         deadAll.push_back(e);
       break;
     }

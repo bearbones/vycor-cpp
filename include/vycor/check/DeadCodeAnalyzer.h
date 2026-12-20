@@ -18,6 +18,7 @@
 #include "vycor/callgraph/CallGraph.h"
 #include "vycor/check/GlobalIndex.h"
 
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringRef.h"
 
 #include <set>
@@ -56,6 +57,16 @@ public:
   // and overloads sharing a display name merge to the most-alive verdict.
   std::unordered_map<std::string, Liveness> getResults() const;
 
+  // The same verdicts as a list, one entry per display name, with the
+  // node CallGraph::findNode returns for that name. The pointers are into
+  // the graph. Unordered.
+  struct NameVerdict {
+    const std::string *name;
+    const CallGraphNode *node;
+    Liveness liveness;
+  };
+  std::vector<NameVerdict> getNameVerdicts() const;
+
   // Emit Diagnostic entries for dead code.
   std::vector<Diagnostic> getDiagnostics() const;
 
@@ -64,11 +75,12 @@ private:
   std::vector<std::string> entryPoints_;
   std::set<std::string> publicApi_;
 
-  // usr strings (BFS runs in usr space; see getResults for the name view).
-  std::set<std::string> pessimisticAlive_;
-  std::set<std::string> optimisticAlive_;
+  // usr ids (the walk runs in usr space; getNameVerdicts is the name view).
+  using AliveSet = llvm::DenseSet<StringInterner::Id>;
+  AliveSet pessimisticAlive_;
+  AliveSet optimisticAlive_;
 
-  void bfs(bool includeVirtualPlausible, std::set<std::string> &alive);
+  void bfs(bool includeVirtualPlausible, AliveSet &alive);
 };
 
 } // namespace vycor
