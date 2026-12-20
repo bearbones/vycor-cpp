@@ -17,6 +17,7 @@
 
 #include "vycor/callgraph/StringInterner.h"
 
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 
@@ -416,6 +417,32 @@ private:
         return false;
       ids_.insert(it, id);
       return true;
+    }
+    /// Add every id of `sorted` (ascending, unique) in one pass over both
+    /// lists, appending the ids that were not present to `added`.
+    void insertSorted(llvm::ArrayRef<SId> sorted,
+                      llvm::SmallVectorImpl<SId> &added) {
+      if (ids_.empty()) {
+        ids_.assign(sorted.begin(), sorted.end());
+        added.append(sorted.begin(), sorted.end());
+        return;
+      }
+      llvm::SmallVector<SId, 2> merged;
+      merged.reserve(ids_.size() + sorted.size());
+      const SId *mine = ids_.begin();
+      const SId *const mineEnd = ids_.end();
+      for (SId id : sorted) {
+        while (mine != mineEnd && *mine < id)
+          merged.push_back(*mine++);
+        if (mine != mineEnd && *mine == id) {
+          ++mine;
+        } else {
+          added.push_back(id);
+        }
+        merged.push_back(id);
+      }
+      merged.append(mine, mineEnd);
+      ids_ = std::move(merged);
     }
     void erase(SId id) {
       auto it = std::lower_bound(ids_.begin(), ids_.end(), id);

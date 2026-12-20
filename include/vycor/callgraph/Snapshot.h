@@ -174,7 +174,7 @@ struct SnapshotLoadStats {
 /// provenance (edgeIndex_, tuEdges_, nodeContributors_, tuNodes_), the
 /// ControlFlowIndex set-dedup keys and per-TU map, ChannelIndex's per-TU
 /// map — none of which a query reads (docs/megascope-cli-review.md §3.1.2).
-/// A read-only graph asserts if mutated afterwards; `index` and
+/// A read-only graph ignores a later mutation and warns once; `index` and
 /// worker shards must load Mutable.
 enum class LoadMode { Mutable, ReadOnly };
 

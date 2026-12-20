@@ -1315,3 +1315,59 @@ TEST_CASE("SnapshotIO::save is byte-for-byte deterministic across map insertion 
   CHECK(g1.edgeCount() == 0);
 }
 
+
+TEST_CASE("a node's contributor list is taken as a set whatever its order",
+          "[snapshot]") {
+  // The writer emits each node's contributing TUs ascending. A file that
+  // lists them in another order (damage sealed with fresh checksums) names
+  // the same set, and the load builds it without depending on the order.
+  CallGraph g;
+  const std::vector<std::string> tus = {"/src/a.cpp", "/src/b.cpp",
+                                        "/src/c.cpp", "/src/d.cpp"};
+  for (const std::string &tu : tus) {
+    CallGraphNode node;
+    node.qualifiedName = "sharedInline";
+    node.file = "/src/ZZcontributors.h";
+    node.line = 7;
+    g.addNode(node, tu);
+  }
+  auto path = tempSnapshotPath("contributor-order");
+  REQUIRE(SnapshotIO::save(path, g, ControlFlowIndex(), SnapshotMeta()));
+  const auto readAll = [&]() {
+    std::ifstream in(path, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)),
+                       std::istreambuf_iterator<char>());
+  };
+  const std::string original = readAll();
+
+  // The node record after its file string: line u32, flags u8, the empty
+  // enclosing class (length 0), the contributor count, then the ids.
+  const std::string file = "/src/ZZcontributors.h";
+  auto at = original.find(file);
+  REQUIRE(at != std::string::npos);
+  at += file.size() + 4 + 1 + 4;
+  REQUIRE(original.compare(at, 4, std::string("\x04\0\0\0", 4)) == 0);
+  at += 4;
+  std::string reversed = original;
+  for (size_t i = 0; i < tus.size(); ++i)
+    reversed.replace(at + 4 * i, 4, original, at + 4 * (tus.size() - 1 - i),
+                     4);
+  REQUIRE(reversed != original);
+  testing::resealSnapshot(reversed);
+  std::ofstream(path, std::ios::binary | std::ios::trunc) << reversed;
+
+  auto loaded = SnapshotIO::load(path, nullptr, LoadMode::Mutable);
+  REQUIRE(loaded.has_value());
+  // Saved again, the set is in the writer's order: the original image.
+  REQUIRE(SnapshotIO::save(path, loaded->graph, loaded->cfIndex,
+                           loaded->meta, loaded->channels,
+                           loaded->references));
+  CHECK(readAll() == original);
+  // Each TU's registration is released once; the node goes with the last.
+  for (size_t i = 0; i < tus.size(); ++i) {
+    CHECK(loaded->graph.findNode("sharedInline") != nullptr);
+    loaded->graph.removeTU(tus[i]);
+  }
+  CHECK(loaded->graph.findNode("sharedInline") == nullptr);
+  std::remove(path.c_str());
+}

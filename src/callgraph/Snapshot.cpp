@@ -1070,9 +1070,11 @@ std::optional<SnapshotData> SnapshotIO::load(const std::string &path,
       g.readOnly_ = !mutableLoad;
 
       // Nodes: direct install, rebuilding nodeContributors_/tuNodes_ from the
-      // per-node contributor lists (skipped over on a read-only load: they
-      // exist for removeTU/absorb only, and were ~12 us per node — 1.2 s of
-      // a 5.3 s load on the 938-TU testbed).
+      // per-node contributor lists. A read-only load steps over the lists
+      // without decoding them (they exist for removeTU/absorb only, and
+      // were ~12 us per node — 1.2 s of a 5.3 s load on the 938-TU
+      // testbed), so it does not check their ids either: a file whose only
+      // damage is there answers queries and fails a mutable load.
       // The per-TU lists of a contributor id, found once per TU: the maps
       // never move a mapped vector.
       std::vector<std::vector<SId> *> tuNodeLists;
@@ -1091,6 +1093,10 @@ std::optional<SnapshotData> SnapshotIO::load(const std::string &path,
           tuEdgeLists[tuId] = &g.tuEdges_[tuId];
         return *tuEdgeLists[tuId];
       };
+
+      // One node's contributor list as read, and the ids it added.
+      llvm::SmallVector<SId, 64> contributorIds;
+      llvm::SmallVector<SId, 64> newContributors;
 
       uint32_t nodeCount = r.count();
       g.nodes_.reserve(nodeCount);
@@ -1113,22 +1119,46 @@ std::optional<SnapshotData> SnapshotIO::load(const std::string &path,
         node.usr = g.interner_.resolve(nameId);
         node.qualifiedName = g.interner_.resolve(displayId);
         // Rebuild the disambiguation index (no extra serialization
-        // needed): a usr enters its display name's list when its node is
-        // installed, so the list holds each usr once.
-        if (g.nodes_.emplace(nameId, std::move(node)).second)
-          g.byName_[displayId].push_back(nameId);
+        // needed). A usr's first record installs its node, and the usr
+        // cannot be in the name's list before that; only a second record
+        // for the same usr (the writer emits none) has to search the list.
+        const bool installed = g.nodes_.emplace(nameId, std::move(node)).second;
+        auto &candidates = g.byName_[displayId];
+        if (installed || std::find(candidates.begin(), candidates.end(),
+                                   nameId) == candidates.end())
+          candidates.push_back(nameId);
         if (!mutableLoad) {
           r.skip(uint64_t(contribCount) * 4);
           continue;
         }
         if (contribCount == 0)
           continue;
-        CallGraph::ContributorSet &contributors = g.nodeContributors_[nameId];
+        // The writer emits the ids ascending and unique; a list that is
+        // not is put in that order first, so the set is built in one merge
+        // whatever the file holds.
+        contributorIds.clear();
+        bool ascending = true;
         for (uint32_t c = 0; r.ok && c < contribCount; ++c) {
           SId tuId = gid(r.u32());
-          if (r.ok && contributors.insert(tuId))
-            tuNodesOf(tuId).push_back(nameId);
+          if (!r.ok)
+            break;
+          if (!contributorIds.empty() && tuId <= contributorIds.back())
+            ascending = false;
+          contributorIds.push_back(tuId);
         }
+        if (!r.ok)
+          break;
+        if (!ascending) {
+          std::sort(contributorIds.begin(), contributorIds.end());
+          contributorIds.erase(
+              std::unique(contributorIds.begin(), contributorIds.end()),
+              contributorIds.end());
+        }
+        newContributors.clear();
+        g.nodeContributors_[nameId].insertSorted(contributorIds,
+                                                 newContributors);
+        for (SId tuId : newContributors)
+          tuNodesOf(tuId).push_back(nameId);
       }
 
       mark("nodes");
@@ -1137,8 +1167,11 @@ std::optional<SnapshotData> SnapshotIO::load(const std::string &path,
       // rebuilding edgeIndex_/outEdges_/inEdges_/tuEdges_ as we go. Saved
       // edges are all live, so refs == 0 marks a corrupt record.
       uint32_t edgeCount = r.count();
+      // An edge record is at least 27 bytes, which bounds the table by the
+      // bytes present rather than by the count the file claims.
       if (mutableLoad)
-        g.edgeIndex_.reserve(edgeCount);
+        g.edgeIndex_.reserve(std::min<uint64_t>(
+            edgeCount, static_cast<uint64_t>(r.end - r.p) / 27));
       for (uint32_t i = 0; r.ok && i < edgeCount; ++i) {
         CallGraph::StoredEdge se;
         se.caller = gid(r.u32());
