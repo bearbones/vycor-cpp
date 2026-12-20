@@ -101,14 +101,15 @@ void CallGraph::reserveEdges(size_t n) {
 }
 
 namespace {
-// A LoadMode::ReadOnly graph never mutates: it skipped the provenance maps
+// A LoadMode::ReadOnly or AbsorbOnly graph never mutates: it skipped maps
 // every mutator relies on. Reachable only through a programming error, so
 // the mutator returns unchanged — in Release too — and says so once.
 void warnReadOnlyMutation() {
   static std::once_flag once;
   std::call_once(once, [] {
     llvm::errs() << "vycor: WARNING: ignored a mutation of a read-only "
-                    "call graph (LoadMode::ReadOnly snapshot load)\n";
+                    "call graph (a LoadMode::ReadOnly or AbsorbOnly "
+                    "snapshot load)\n";
   });
 }
 

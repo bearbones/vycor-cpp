@@ -1422,4 +1422,75 @@ TEST_CASE("a second node record for one usr is refused", "[snapshot]") {
     CHECK(stats.error.find("graph") != std::string::npos);
   }
   std::remove(path.c_str());
+
+TEST_CASE("an absorb-only load merges exactly as a mutable load does",
+          "[snapshot]") {
+  auto shardPath = tempSnapshotPath("absorb-only-shard");
+  {
+    CallGraph g = makeGraph();
+    ControlFlowIndex cf = makeCfIndex();
+    ChannelIndex ch = makeChannelIndex();
+    REQUIRE(SnapshotIO::save(shardPath, g, cf, makeMeta(), ch));
+  }
+  // An accumulator that already holds another TU's facts, so the shard's
+  // strings, nodes and edges meet existing ones.
+  const auto accumulate = [&](LoadMode mode) {
+    auto path = tempSnapshotPath("absorb-only-result");
+    CallGraph g;
+    g.addNode({"helper", "/src/a.cpp", 3, false, false, ""}, "/src/z.cpp");
+    g.addNode({"other", "/src/z.cpp", 1, false, false, ""}, "/src/z.cpp");
+    g.addEdge({"other", "helper", EdgeKind::DirectCall, Confidence::Proven,
+               "/src/z.cpp:2:3", 0, ExecutionContext::Synchronous},
+              "/src/z.cpp");
+    ControlFlowIndex cf;
+    ChannelIndex ch;
+    ReferenceIndex refs;
+    auto shard = SnapshotIO::load(shardPath, nullptr, mode);
+    REQUIRE(shard.has_value());
+    g.absorb(shard->graph);
+    cf.absorb(shard->cfIndex);
+    ch.absorb(shard->channels);
+    refs.absorb(shard->references);
+    REQUIRE(SnapshotIO::save(path, g, cf, makeMeta(), ch, refs));
+    std::ifstream in(path, std::ios::binary);
+    std::string bytes((std::istreambuf_iterator<char>(in)),
+                      std::istreambuf_iterator<char>());
+    std::remove(path.c_str());
+    return bytes;
+  };
+  const std::string viaMutable = accumulate(LoadMode::Mutable);
+  const std::string viaAbsorbOnly = accumulate(LoadMode::AbsorbOnly);
+  CHECK(viaAbsorbOnly == viaMutable);
+
+  // What the mode leaves out: the shard's own graph ignores mutation.
+  auto shard = SnapshotIO::load(shardPath, nullptr, LoadMode::AbsorbOnly);
+  REQUIRE(shard.has_value());
+  CHECK(shard->graph.nodeCount() == makeGraph().nodeCount());
+  CHECK(shard->graph.edgeCount() == makeGraph().edgeCount());
+  CHECK(shard->cfIndex.size() == makeCfIndex().size());
+  CHECK(shard->graph.removeTU("/src/a.cpp") == 0);
+  CHECK(shard->graph.edgeCount() == makeGraph().edgeCount());
+  std::remove(shardPath.c_str());
+}
+
+TEST_CASE("a string table installed without an index still interns "
+          "correctly",
+          "[snapshot][interner]") {
+  StringInterner interner;
+  REQUIRE(interner.installStringsUnindexed({"zero", "one", "two", "one"}));
+  CHECK(interner.size() == 4);
+  CHECK(interner.resolve(2) == "two");
+  // A lookup scans; the first of two equal strings is the id, as with an
+  // indexed install.
+  CHECK(interner.find("one") == std::optional<StringInterner::Id>(1));
+  CHECK_FALSE(interner.find("three").has_value());
+  // The first intern builds the index: known strings keep their ids and a
+  // new one gets the next.
+  CHECK(interner.intern("two") == 2);
+  CHECK(interner.intern("one") == 1);
+  CHECK(interner.intern("three") == 4);
+  CHECK(interner.find("three") == std::optional<StringInterner::Id>(4));
+  CHECK(interner.find("zero") == std::optional<StringInterner::Id>(0));
+  // Only an empty interner takes a table.
+  CHECK_FALSE(interner.installStringsUnindexed({"late"}));
 }

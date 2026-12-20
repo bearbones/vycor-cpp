@@ -360,13 +360,17 @@ void emitInternerTable(ByteSink &out, const StringInterner &interner) {
 
 /// Read a serialized interner table and bulk-install it into `interner`
 /// (which must be freshly constructed, so ids match by position).
-bool readInternerTable(Reader &r, StringInterner &interner) {
+bool readInternerTable(Reader &r, StringInterner &interner,
+                       bool indexed = true) {
   uint32_t n = r.count();
   std::vector<std::string> table;
   table.reserve(n);
   for (uint32_t i = 0; r.ok && i < n; ++i)
     table.push_back(r.text());
-  return r.ok && interner.installStrings(std::move(table));
+  if (!r.ok)
+    return false;
+  return indexed ? interner.installStrings(std::move(table))
+                 : interner.installStringsUnindexed(std::move(table));
 }
 
 const char *sectionName(uint8_t kind) {
@@ -942,7 +946,10 @@ std::optional<SnapshotData> SnapshotIO::load(const std::string &path,
                                              LoadMode mode, unsigned needs) {
   using SId = StringInterner::Id;
   using Clock = std::chrono::steady_clock;
-  const bool mutableLoad = mode == LoadMode::Mutable;
+  // AbsorbOnly decodes everything a mutable load does (the provenance
+  // included) and builds no lookup structure: see LoadMode.
+  const bool mutableLoad = mode != LoadMode::ReadOnly;
+  const bool absorbOnly = mode == LoadMode::AbsorbOnly;
 
   const auto loadStart = Clock::now();
   auto bufOrErr = llvm::MemoryBuffer::getFile(path, /*IsText=*/false,
@@ -1049,7 +1056,7 @@ std::optional<SnapshotData> SnapshotIO::load(const std::string &path,
       return fail(why);
     // Graph interner table: installed ids match the saved ids by position, so
     // every raw id below is valid verbatim — no interning per record.
-    if (!readInternerTable(r, out.graph.interner_)) {
+    if (!readInternerTable(r, out.graph.interner_, !absorbOnly)) {
       return malformed();
     }
     mark("graph_interner");
@@ -1067,7 +1074,7 @@ std::optional<SnapshotData> SnapshotIO::load(const std::string &path,
       // Freshly constructed and not yet shared, but keep the mutating-ops-
       // hold-mutex_ discipline while writing private state.
       std::lock_guard<std::mutex> lock(g.mutex_);
-      g.readOnly_ = !mutableLoad;
+      g.readOnly_ = !mutableLoad || absorbOnly;
 
       // Nodes: direct install, rebuilding nodeContributors_/tuNodes_ from the
       // per-node contributor lists. A read-only load steps over the lists
@@ -1080,7 +1087,8 @@ std::optional<SnapshotData> SnapshotIO::load(const std::string &path,
       std::vector<std::vector<SId> *> tuNodeLists;
       std::vector<std::vector<size_t> *> tuEdgeLists;
       if (mutableLoad) {
-        tuNodeLists.assign(internedCount, nullptr);
+        if (!absorbOnly)
+          tuNodeLists.assign(internedCount, nullptr);
         tuEdgeLists.assign(internedCount, nullptr);
       }
       auto tuNodesOf = [&](SId tuId) -> std::vector<SId> & {
@@ -1126,7 +1134,8 @@ std::optional<SnapshotData> SnapshotIO::load(const std::string &path,
           r.ok = false;
           break;
         }
-        g.byName_[displayId].push_back(nameId);
+        if (!absorbOnly)
+          g.byName_[displayId].push_back(nameId);
         if (!mutableLoad) {
           r.skip(uint64_t(contribCount) * 4);
           continue;
@@ -1157,8 +1166,9 @@ std::optional<SnapshotData> SnapshotIO::load(const std::string &path,
         newContributors.clear();
         g.nodeContributors_[nameId].insertSorted(contributorIds,
                                                  newContributors);
-        for (SId tuId : newContributors)
-          tuNodesOf(tuId).push_back(nameId);
+        if (!absorbOnly)
+          for (SId tuId : newContributors)
+            tuNodesOf(tuId).push_back(nameId);
       }
 
       mark("nodes");
@@ -1169,7 +1179,7 @@ std::optional<SnapshotData> SnapshotIO::load(const std::string &path,
       uint32_t edgeCount = r.count();
       // An edge record is at least 27 bytes, which bounds the table by the
       // bytes present rather than by the count the file claims.
-      if (mutableLoad)
+      if (mutableLoad && !absorbOnly)
         g.edgeIndex_.reserve(std::min<uint64_t>(
             edgeCount, static_cast<uint64_t>(r.end - r.p) / 27));
       for (uint32_t i = 0; r.ok && i < edgeCount; ++i) {
@@ -1188,7 +1198,7 @@ std::optional<SnapshotData> SnapshotIO::load(const std::string &path,
         if (!r.ok)
           break;
         size_t idx = g.edges_.size();
-        if (mutableLoad)
+        if (mutableLoad && !absorbOnly)
           g.edgeIndex_.try_emplace(CallGraph::keyOf(se), idx);
         g.edges_.push_back(se);
         ++g.liveEdgeCount_;
@@ -1207,7 +1217,7 @@ std::optional<SnapshotData> SnapshotIO::load(const std::string &path,
       // groups the edge indices by id (ascending within an id, which is
       // the stored order), so each list is inserted once at its final
       // size.
-      if (r.ok) {
+      if (r.ok && !absorbOnly) {
         const size_t loaded = g.edges_.size();
         std::vector<uint32_t> start;
         std::vector<uint32_t> grouped(loaded);
@@ -1304,7 +1314,8 @@ std::optional<SnapshotData> SnapshotIO::load(const std::string &path,
       r.ok = false;
     if (mutableLoad) {
       r.p = tableStart;
-      if (!r.ok || !readInternerTable(r, out.cfIndex.interner_)) {
+      if (!r.ok ||
+          !readInternerTable(r, out.cfIndex.interner_, !absorbOnly)) {
         return malformed();
       }
       if (r.p != tableStart + tableBytes)
@@ -1402,7 +1413,7 @@ std::optional<SnapshotData> SnapshotIO::load(const std::string &path,
       // Rebuild the dedup key maps so post-load addCallSiteContext dedups
       // against the loaded tables (tables are small; the empty entry 0 is
       // never keyed — intern*Set returns 0 for empty sets structurally).
-      if (r.ok && mutableLoad) {
+      if (r.ok && mutableLoad && !absorbOnly) {
         for (uint32_t i = 1; i < cf.scopeSets_.size(); ++i)
           cf.scopeSetIds_.emplace(
               ControlFlowIndex::scopeSetKey(cf.scopeSets_[i]), i);
@@ -1425,7 +1436,8 @@ std::optional<SnapshotData> SnapshotIO::load(const std::string &path,
       uint32_t ctxCount = mutableLoad ? r.count() : 0;
       // A spelling often identifies one context. Many sites share a caller
       // or callee, so size those tables by the names encountered.
-      cf.bySite_.reserve(ctxCount);
+      if (!absorbOnly)
+        cf.bySite_.reserve(ctxCount);
       for (uint32_t i = 0; r.ok && i < ctxCount; ++i) {
         SId caller = cid(r.u32());
         SId callee = cid(r.u32());
@@ -1445,6 +1457,15 @@ std::optional<SnapshotData> SnapshotIO::load(const std::string &path,
           r.ok = false;
         if (!r.ok)
           break;
+        if (absorbOnly) {
+          // The records alone: absorb reads them in order and nothing else.
+          cf.contexts_.push_back(ControlFlowIndex::StoredContext{
+              caller, callee, callerDisplay, calleeDisplay, site, tuPath,
+              scopeSet, guardSet, raiiSet, noexceptSpec, insideCatch,
+              /*live=*/true});
+          ++cf.liveCount_;
+          continue;
+        }
         cf.insertStored(caller, callee, callerDisplay, calleeDisplay, site,
                         tuPath, scopeSet, guardSet, raiiSet, noexceptSpec,
                         insideCatch, /*trackTu=*/mutableLoad);
@@ -1854,15 +1875,18 @@ SnapshotIO::merge(const std::vector<std::string> &inputPaths,
   TuOutcomes mergedOutcomes;
   uint64_t maxBakeStartNs = 0;
 
+  auto cannotLoad = [&](const std::string &path, const std::string &why) {
+    return fail("cannot load '" + path + "': " +
+                (why.empty() ? std::string("missing or unreadable file")
+                             : why));
+  };
   for (const auto &path : inputPaths) {
+    // The meta section first: which TUs the shard holds decides how much
+    // of it has to be decoded.
     SnapshotLoadStats loadStats;
-    auto snap = SnapshotIO::load(path, &loadStats, LoadMode::Mutable,
-                                 kSectionAll);
-    if (!snap) {
-      std::string why = loadStats.error.empty() ? "missing or unreadable file"
-                                                : loadStats.error;
-      return fail("cannot load '" + path + "': " + why);
-    }
+    auto snap = SnapshotIO::load(path, &loadStats, LoadMode::ReadOnly, 0);
+    if (!snap)
+      return cannotLoad(path, loadStats.error);
 
     if (!haveConfig) {
       out.meta.collapsePaths = snap->meta.collapsePaths;
@@ -1937,29 +1961,46 @@ SnapshotIO::merge(const std::vector<std::string> &inputPaths,
     // earlier snapshot (e.g. a diamond dependency in a build graph), skip
     // absorbing its indexes so edges, contexts, and channel sites are
     // never double-counted.
-    if (!snap->meta.files.empty() && newTusInShard == 0)
+    // Its sections are not decoded, but a damaged input still fails the
+    // merge.
+    if (!snap->meta.files.empty() && newTusInShard == 0) {
+      std::string why;
+      if (!SnapshotIO::verify(path, &why))
+        return cannotLoad(path, why);
       continue;
+    }
+
+    // The first shard becomes the result and a shard that repeats a TU
+    // has that TU removed first: both need the full mutable form. Every
+    // other shard is only read by absorb.
+    const bool becomesResult = firstShard && overlapping.empty();
+    const LoadMode mode = becomesResult || !overlapping.empty()
+                              ? LoadMode::Mutable
+                              : LoadMode::AbsorbOnly;
+    SnapshotLoadStats fullStats;
+    auto full = SnapshotIO::load(path, &fullStats, mode, kSectionAll);
+    if (!full)
+      return cannotLoad(path, fullStats.error);
 
     if (!overlapping.empty()) {
-      snap->graph.removeTUs(overlapping);
-      snap->cfIndex.removeTUs(overlapping);
-      snap->channels.removeTUs(overlapping);
-      snap->references.removeTUs(overlapping);
+      full->graph.removeTUs(overlapping);
+      full->cfIndex.removeTUs(overlapping);
+      full->channels.removeTUs(overlapping);
+      full->references.removeTUs(overlapping);
     }
 
-    if (firstShard && overlapping.empty()) {
-      out.graph = std::move(snap->graph);
-      out.cfIndex = std::move(snap->cfIndex);
-      out.channels = std::move(snap->channels);
-      out.references = std::move(snap->references);
-      firstShard = false;
+    if (becomesResult) {
+      out.graph = std::move(full->graph);
+      out.cfIndex = std::move(full->cfIndex);
+      out.channels = std::move(full->channels);
+      out.references = std::move(full->references);
     } else {
-      out.graph.absorb(snap->graph);
-      out.cfIndex.absorb(snap->cfIndex);
-      out.channels.absorb(snap->channels);
-      out.references.absorb(snap->references);
-      firstShard = false;
+      out.graph.absorb(full->graph);
+      out.cfIndex.absorb(full->cfIndex);
+      out.channels.absorb(full->channels);
+      out.references.absorb(full->references);
     }
+    firstShard = false;
   }
 
   SnapshotIO::recordDependencies(out.meta, mergedDeps);

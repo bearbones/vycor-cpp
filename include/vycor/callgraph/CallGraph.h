@@ -547,8 +547,9 @@ private:
   // nodes instead of scanning every node in the graph.
   std::unordered_map<SId, std::vector<SId>> tuNodes_;
   size_t liveEdgeCount_ = 0;
-  // Set by a LoadMode::ReadOnly snapshot load: the provenance maps above
-  // were skipped, so mutation would corrupt the graph. Every mutator
+  // Set by a LoadMode::ReadOnly snapshot load (the provenance maps above
+  // were skipped) and by an AbsorbOnly one (the lookup maps were): either
+  // way mutation would corrupt the graph. Every mutator
   // returns unchanged on it (Release too) and warns once.
   bool readOnly_ = false;
 

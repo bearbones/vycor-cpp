@@ -420,7 +420,10 @@ BakedIndexes bakeIsolatedWithRunner(const WorkerRunner &runner,
       runner, files, workers, shardDir,
       [&](const std::string &shardPath,
           const std::vector<std::string> &batchTus, double wallMs) {
-        auto snap = SnapshotIO::load(shardPath);
+        // The first shard becomes the result; the rest are only absorbed.
+        auto snap = SnapshotIO::load(shardPath, nullptr,
+                                     firstShard ? LoadMode::Mutable
+                                                : LoadMode::AbsorbOnly);
         if (!snap)
           return false;
         if (expected && (snap->meta.collapsePaths != expected->collapsePaths ||
