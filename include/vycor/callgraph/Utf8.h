@@ -20,6 +20,7 @@
 #include "llvm/Support/JSON.h"
 
 #include <cstdint>
+#include <cstring>
 #include <string>
 
 namespace vycor {
@@ -70,7 +71,24 @@ namespace vycor {
 //     prints the same in `info` as in a tool payload.
 // ============================================================================
 
-inline bool isValidUtf8(llvm::StringRef s) { return llvm::json::isUTF8(s); }
+inline bool isValidUtf8(llvm::StringRef s) {
+  // Nearly every string an index holds is ASCII, which is valid as it
+  // stands: test eight bytes at a time and leave a string with any high
+  // bit set to the full decoder.
+  constexpr uint64_t kHighBits = 0x8080808080808080ull;
+  const char *p = s.data();
+  size_t left = s.size();
+  for (; left >= 8; p += 8, left -= 8) {
+    uint64_t word;
+    std::memcpy(&word, p, 8);
+    if (word & kHighBits)
+      return llvm::json::isUTF8(s);
+  }
+  uint64_t tail = 0;
+  if (left != 0)
+    std::memcpy(&tail, p, left);
+  return (tail & kHighBits) == 0 || llvm::json::isUTF8(s);
+}
 
 namespace utf8_detail {
 
