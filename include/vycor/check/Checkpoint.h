@@ -114,6 +114,10 @@ struct CheckIndexPayload {
   std::vector<std::pair<std::string, std::string>> baseEdges;
   std::vector<std::pair<std::string, std::string>> ctorEdges;
   std::vector<std::pair<std::string, std::string>> convOpEdges;
+  // The TU's phase-2 probe (check/TuProbe.h). Not part of a GlobalIndex:
+  // capture leaves it empty and applyTo ignores it; the parse that built
+  // the shard sets it and the reader hands it to the phase-2 selection.
+  TuProbe probe;
 
   static CheckIndexPayload capture(const GlobalIndex &shard);
   void applyTo(GlobalIndex &into) const;
@@ -170,8 +174,10 @@ public:
   // failure — megascope's rule (callgraph/TuOutcome.h). Only the
   // attempts-exhausted skip (attempts()) outlives a failure.
   // `outcome`, when non-null, receives how the recorded parse ended.
+  // `probe`, when non-null, receives the TU's phase-2 probe.
   bool replayPhase1(const std::string &tu, const FileStamp &stamp,
-                    GlobalIndex &into, TuOutcome *outcome = nullptr) const;
+                    GlobalIndex &into, TuOutcome *outcome = nullptr,
+                    TuProbe *probe = nullptr) const;
 
   // Appends the TU's phase-2 diagnostics to `out` when a record with a
   // matching stamp AND matching index-set hash exists and that parse was
@@ -189,9 +195,11 @@ public:
                      const std::optional<TuOutcome> &why = std::nullopt);
   // `outcome` is how the parse ended (a TU whose parse reported errors is
   // recorded too, so a resume reports it the same way).
+  // `probe`, when non-null, is journaled as the TU's phase-2 probe.
   void recordPhase1(const std::string &tu, const FileStamp &stamp,
                     const GlobalIndex &shard,
-                    const TuOutcome &outcome = kCleanParse);
+                    const TuOutcome &outcome = kCleanParse,
+                    const TuProbe *probe = nullptr);
   void recordPhase1(const std::string &tu, const FileStamp &stamp,
                     const CheckIndexPayload &payload,
                     const TuOutcome &outcome = kCleanParse);

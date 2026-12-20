@@ -250,6 +250,13 @@ static llvm::cl::opt<bool>
                                        "position"),
                         llvm::cl::sub(CheckCmd));
 
+static llvm::cl::opt<bool> CheckReparseAll(
+    "reparse-all",
+    llvm::cl::desc("Parse every TU a second time for the per-TU analysis "
+                   "instead of only the TUs whose first parse shows it could "
+                   "report something (same result; for comparing the two)"),
+    llvm::cl::Hidden, llvm::cl::sub(CheckCmd));
+
 static llvm::cl::opt<bool>
     MegascopeNoWait("no-wait",
         llvm::cl::desc("Fail at once when another index process "
@@ -1076,6 +1083,7 @@ int main(int argc, const char **argv) {
     opts.enableExceptionBoundaryDiag =
         enabledChecks.count("exception-boundary-escape") > 0;
     opts.warnSameScore = CheckWarnSameScore;
+    opts.elideSecondParse = !CheckReparseAll;
     opts.modelConvertibility = CheckModelConvertibility;
     opts.includeCallSiteLocations = CheckExceptionEscapeCallSiteLocations;
     opts.absolutePaths = CheckAbsolutePaths;
@@ -1111,17 +1119,24 @@ int main(int argc, const char **argv) {
         std::vector<std::pair<std::string, vycor::CheckIndexPayload>> shards;
         std::vector<vycor::TuOutcome> outcomes;
         shards.reserve(files.size());
+        const bool collectProbes = !vycor::everyTuNeedsSecondParse(opts);
         for (const auto &file : files) {
           llvm::errs() << "WORKER-TU " << file << "\n";
           vycor::GlobalIndex shard;
+          vycor::TuProbe probe;
           auto tool = vycor::makeClangTool(*compDb, {file});
           vycor::IndexerActionFactory factory(
             shard, opts.enableOdrDiag,
             opts.enableStaticInitOrderDiag || opts.enableExceptionEscapeDiag,
               opts.enableAbiLayoutDiag, opts.collectNoexceptFacts(),
               opts.enableIsaLeakDiag);
+          // The parent decides from the probe whether the TU is parsed
+          // again for phase 2 (check/TuProbe.h).
+          if (collectProbes)
+            factory.setAfterIndexing(vycor::probeCollector(opts, probe));
           outcomes.push_back(vycor::outcomeForToolStatus(tool.run(&factory)));
           shards.emplace_back(file, vycor::CheckIndexPayload::capture(shard));
+          shards.back().second.probe = std::move(probe);
         }
         if (!vycor::writeCheckIndexShard(CheckWorkerOut, shards,
                                           outcomes)) {
@@ -1210,6 +1225,8 @@ int main(int argc, const char **argv) {
         if (CheckAbsolutePaths)
           workerArgv.push_back("--absolute-paths");
         workerArgv.push_back("--checks=" + workerChecks);
+        if (CheckReparseAll)
+          workerArgv.push_back("--reparse-all");
         if (!CheckOrgConfig.empty()) {
           workerArgv.push_back("--org-config");
           workerArgv.push_back(CheckOrgConfig);
@@ -1282,6 +1299,10 @@ int main(int argc, const char **argv) {
     vycor::AnalysisReport analysisReport;
     auto diagnostics = vycor::runAnalysis(*compDb, files, opts, &mergedIndex,
                                           &analysisReport);
+    if (CheckVerbose)
+      llvm::errs() << "check: " << analysisReport.secondParses << " of "
+                   << files.size()
+                   << " TU(s) parsed a second time for the per-TU analysis\n";
 
     // Graph-backed checks (dead-code, static-init-hazards) and the
     // reference-backed could-be-internal share one load or one bake.

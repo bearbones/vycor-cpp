@@ -291,9 +291,18 @@ void use_b() {
   auto shardDiags = runAnalysis(*db, {a, b}, shardOpts, &shardIndex);
 
   const std::vector<TuOutcome> clean{TuOutcome{TuStatus::Indexed, ""}};
+  // The index of both TUs under one name, with a probe holding one of each
+  // kind of record (check/TuProbe.h).
+  CheckIndexPayload shardPayload = CheckIndexPayload::capture(shardIndex);
+  shardPayload.probe.collected = true;
+  shardPayload.probe.calls.push_back(
+      {"Lib::scale", {"Lib::Vec", "int"}, {"Lib::Vec", "double"}});
+  shardPayload.probe.ctads.push_back({"Lib::Box", "Lib::Box<int>"});
+  shardPayload.probe.instantiations.push_back(
+      TuProbe::instantiationKey("Lib::Traits", "int"));
+  shardPayload.probe.includedFiles.push_back(TuProbe::fileHash(a));
   if (!writeCheckIndexShard(fuzz::scratchPath("index.shard"),
-                             {{a, CheckIndexPayload::capture(shardIndex)}},
-                             clean) ||
+                             {{a, shardPayload}}, clean) ||
       !writeCheckDiagShard(fuzz::scratchPath("diag.shard"),
                             {{a, shardDiags}}, clean) ||
       !writeGlobalIndexFile(fuzz::scratchPath("global.index"), shardIndex)) {

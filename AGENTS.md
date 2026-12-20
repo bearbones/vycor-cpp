@@ -55,6 +55,7 @@ The codebase is split into four feature areas:
 | `GlobalIndex.h/.cpp` | In-memory database of all function overloads and deduction guides discovered across the project |
 | `Indexer.h/.cpp` | Phase-1 AST visitor: walks every translation unit and populates `GlobalIndex` |
 | `Analyzer.h/.cpp` | Phase-2 AST visitor: compares each TU's resolved names against `GlobalIndex`; emits `Diagnostic` entries for fragile resolutions |
+| `TuProbe.h/.cpp` | The phase-2 probe: what a TU's phase-1 parse records so that `ProbeEvaluator` can tell, against the merged index, whether the analyzer could report anything for it — only those TUs are parsed a second time. Also the overload scoring both share (`prepareAdlCall`, `classifyAdlCandidate`) |
 | `Checkpoint.h/.cpp` | `--checkpoint` journal: append-only per-TU record of phase-1 index contributions and phase-2 diagnostics, so a killed run resumes without re-parsing finished TUs |
 | `Report.h/.cpp` | The CI-gate report: `buildFindings` (check name, severity, root-relative location, fingerprint, duplicate merge), inline suppressions, baselines, the changed-lines filter, `renderText`/`renderJson`/`renderSarif`/`renderSummary`, and `checkExitCode` |
 
@@ -97,10 +98,13 @@ byte-identical across in-process, `--checkpoint`, and
 
 Both phases run per-TU on a worker pool (`AnalysisOptions::threadCount`,
 same 0=hardware/1=serial semantics as `bakeIndexes`; per-file diagnostic
-slots keep output order deterministic). With
+slots keep output order deterministic). Phase 2 parses only the TUs whose
+probe says the analyzer could report something (see "Two-Phase Analysis"
+below); `-v` prints how many. With
 `AnalysisOptions::checkpointPath` set (CLI: `--checkpoint`), per-TU
 progress is journaled and replayed on resume: phase-1 records carry the
-TU's full index contribution (no re-parse on resume), phase-2 records are
+TU's full index contribution and its probe (no re-parse on resume), phase-2
+records (empty for a TU the probe cleared) are
 keyed on a hash of the whole contributing file set (any phase-1 change
 invalidates them all — one TU's diagnostics depend on every other TU's
 declarations), stamps are mtime+size (`FileStamp`), an options-fingerprint
@@ -120,7 +124,7 @@ Token-identical copies at different sites are deliberately not flagged
 are suppressed. This is the ODR class ordinary builds cannot see: linkers
 error on duplicate strong symbols but silently keep one arbitrary copy of
 mismatched weak/COMDAT definitions. OdrEntries ride checkpoint payloads
-and worker shards (since journal/shard format v2; v19 is current).
+and worker shards (since journal/shard format v2; v20 is current — v20 appends the phase-2 probe to the phase-1 payload).
 
 `--isolate-workers [--workers N]` runs the per-TU parses in subprocess
 workers (megascope's model): the parent spawns `check --index-worker` /
@@ -942,6 +946,12 @@ correctly (the CMake build sets it automatically via a compile definition).
 3. **Detect fragility** by extending `AnalyzerVisitor` in `Analyzer.cpp`:
    - Add a `VisitXxxExpr` or `VisitXxxDecl` method.
    - Query `GlobalIndex` and push `Diagnostic` entries.
+   - Give the visit a probe branch (`probe_` set): record in `TuProbe` what
+     it would ask the index, and teach `ProbeEvaluator::needsAnalysis` to
+     answer it. A visit without one is never reached in a TU the probe
+     cleared. A check that cannot be probed (it needs the AST and the
+     merged index together for most TUs) belongs in
+     `everyTuNeedsSecondParse` instead.
 
 4. **Add tests** in `tests/test_adl_ctad.cpp` following the existing pattern
    of constructing in-memory code strings and running `runToolOnCodeWithArgs`.
@@ -963,18 +973,43 @@ See the [example and extension points](docs/morph.md).
 
 ### Two-Phase Analysis
 
-`runAnalysis()` runs two separate `ClangTool` passes over the same file set:
+`runAnalysis()` runs two `ClangTool` passes; the second covers only the
+TUs that can have a finding:
 
 ```
 Pass 1: IndexerActionFactory → IndexerConsumer → IndexerVisitor
   → fills GlobalIndex with all declarations across all TUs
+  → then AnalyzerVisitor in probe mode records the TU's TuProbe
+
+ProbeEvaluator (merged GlobalIndex × each TuProbe) → the TUs to analyze
 
 Pass 2: AnalyzerActionFactory → AnalyzerConsumer → AnalyzerVisitor
-  → reads GlobalIndex, walks each TU, emits Diagnostics
+  → reads GlobalIndex, walks each selected TU, emits Diagnostics
 ```
 
-The two-pass design is necessary because a single TU cannot know what
-declarations exist in other TUs that are not included.
+The analyzer needs a TU's AST and every other TU's declarations at once,
+and a single TU cannot know what exists in TUs it does not include; hence
+two passes. Most TUs have nothing to report, and a frontend parse is
+nearly all of a TU's cost, so the first parse also runs the analyzer's
+visitor in probe mode (`check/TuProbe.h`): the same traversal and AST-side
+conditions, recording what each visit would ask the index — unqualified
+calls with their resolved and argument types, CTAD uses, a 32-bit key per
+implicit instantiation, and a 64-bit hash of each file the parse entered.
+Once the index is merged, `ProbeEvaluator::needsAnalysis` answers those
+questions with the analyzer's own classification, and a TU that could not
+produce a diagnostic is not parsed again. Diagnostics always come from the
+real analyzer over a real parse, so the probe decides only *whether* to
+parse and may err only towards parsing (a key collision costs a parse that
+reports nothing). On 155 llvm-project TUs and on this repository's own 81
+TUs, where nothing is fragile, the run costs half the instructions of
+parsing everything twice.
+
+Every TU is still parsed twice when something reads the AST itself in
+phase 2 — `callback-under-lock`, any registered per-TU organization
+`Check` — or with the hidden `--reparse-all` flag
+(`AnalysisOptions::elideSecondParse = false`), which exists to compare the
+two (`everyTuNeedsSecondParse`; such runs collect no probes).
+`tests/test_check_probe.cpp` holds the equivalence tests.
 
 ### RecursiveASTVisitor
 

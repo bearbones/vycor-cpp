@@ -22,6 +22,7 @@
 #include "clang/Frontend/FrontendAction.h"
 #include "clang/Tooling/Tooling.h"
 
+#include <functional>
 #include <memory>
 
 namespace vycor {
@@ -97,11 +98,18 @@ public:
                   bool collectIsaLeakFacts = false);
   void HandleTranslationUnit(clang::ASTContext &context) override;
 
+  // Called with the finished TU after everything above ran: the place for
+  // a reader of the same parse that is not part of the index (the phase-2
+  // probe, check/TuProbe.h).
+  using AfterIndexing = std::function<void(clang::ASTContext &)>;
+  void setAfterIndexing(AfterIndexing fn) { afterIndexing_ = std::move(fn); }
+
 private:
   GlobalIndex &index_;
   IndexerVisitor visitor_;
   bool collectNoexceptFacts_ = false;
   bool collectIsaLeakFacts_ = false;
+  AfterIndexing afterIndexing_;
 };
 
 // FrontendAction that creates an IndexerConsumer.
@@ -115,6 +123,10 @@ public:
   std::unique_ptr<clang::ASTConsumer>
   CreateASTConsumer(clang::CompilerInstance &ci, llvm::StringRef file) override;
 
+  void setAfterIndexing(IndexerConsumer::AfterIndexing fn) {
+    afterIndexing_ = std::move(fn);
+  }
+
 private:
   GlobalIndex &index_;
   bool collectOdr_ = false;
@@ -122,6 +134,7 @@ private:
   bool collectAbiLayouts_ = false;
   bool collectNoexceptFacts_ = false;
   bool collectIsaLeakFacts_ = false;
+  IndexerConsumer::AfterIndexing afterIndexing_;
 };
 
 // Factory for creating IndexerActions, for use with ClangTool.
@@ -134,6 +147,12 @@ public:
                   bool collectIsaLeakFacts = false);
   std::unique_ptr<clang::FrontendAction> create() override;
 
+  // Every action the factory creates runs `fn` at the end of its TU (see
+  // IndexerConsumer::setAfterIndexing).
+  void setAfterIndexing(IndexerConsumer::AfterIndexing fn) {
+    afterIndexing_ = std::move(fn);
+  }
+
 private:
   GlobalIndex &index_;
   bool collectOdr_ = false;
@@ -141,6 +160,7 @@ private:
   bool collectAbiLayouts_ = false;
   bool collectNoexceptFacts_ = false;
   bool collectIsaLeakFacts_ = false;
+  IndexerConsumer::AfterIndexing afterIndexing_;
 };
 
 } // namespace vycor

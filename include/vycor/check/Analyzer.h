@@ -16,12 +16,15 @@
 #pragma once
 
 #include "vycor/check/GlobalIndex.h"
+#include "vycor/check/TuProbe.h"
 #include "vycor/callgraph/TuOutcome.h"
 
 #include "clang/AST/ASTConsumer.h"
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/Frontend/FrontendAction.h"
 #include "clang/Tooling/Tooling.h"
+
+#include "llvm/ADT/SmallPtrSet.h"
 
 #include <cstdint>
 #include <functional>
@@ -189,6 +192,13 @@ struct AnalysisOptions {
   // When true, exception-escape diagnostics include (file:line) call-site
   // locations along the call chain to the uncaught throw.
   bool includeCallSiteLocations = false;
+
+  // Phase 2 parses only the TUs whose phase-1 probe (check/TuProbe.h)
+  // shows the analyzer could report something; the rest are known to
+  // produce no phase-2 diagnostic. False parses every TU a second time,
+  // which gives the same result at the cost of the parses (the tests
+  // compare the two).
+  bool elideSecondParse = true;
 };
 
 using AnalyzerOptions = AnalysisOptions;
@@ -206,6 +216,12 @@ public:
 
   void setASTContext(clang::ASTContext *ctx) { astContext_ = ctx; }
 
+  // Probe mode (check/TuProbe.h): each visit records in `probe` what it
+  // would have asked the index and reports nothing. finishProbe closes the
+  // probe after the traversal.
+  void setProbe(TuProbe *probe) { probe_ = probe; }
+  void finishProbe();
+
 private:
   const GlobalIndex &index_;
   clang::SourceManager &sm_;
@@ -221,6 +237,12 @@ private:
   // class template is visited once per redeclaration.
   std::set<std::string> reportedSpecs_;
 
+  // Probe mode: the sink, what it already holds, and the class templates
+  // whose instantiations were listed.
+  TuProbe *probe_ = nullptr;
+  std::set<std::string> probeKeys_;
+  llvm::SmallPtrSet<const clang::ClassTemplateDecl *, 32> probedTemplates_;
+
   void populateIncludedFiles() const;
   bool isFileIncluded(const std::string &path) const;
   std::string formatLocation(clang::SourceLocation loc) const;
@@ -228,6 +250,30 @@ private:
   std::string enclosingScope(const clang::Expr *expr) const;
   std::string enclosingScope(const clang::VarDecl *decl) const;
 };
+
+// Fill `probe` from a parsed TU: AnalyzerVisitor in probe mode over the
+// whole TU, under the same options the phase-2 analyzer will run with. The
+// phase-1 parse calls it after indexing
+// (IndexerActionFactory::setAfterIndexing).
+void collectTuProbe(clang::ASTContext &context, const AnalysisOptions &opts,
+                    TuProbe &probe);
+
+// The after-indexing hook for the phase-1 parses of one file
+// (IndexerActionFactory::setAfterIndexing): fills `probe`, which must
+// outlive the parses, from the parse. A file the compilation database
+// compiles under several commands is parsed once per command, and the
+// analyzer reports on each of those parses; one probe cannot stand for
+// parses that may include different files, so from the second parse on
+// the probe is left uncollected and the file is analyzed.
+[[nodiscard]] std::function<void(clang::ASTContext &)>
+probeCollector(const AnalysisOptions &opts, TuProbe &probe);
+
+// Whether phase 2 parses every TU whatever its probe says: something reads
+// the AST itself (callback-under-lock, a registered per-TU organization
+// check), or elision is off. Such a run collects no probes; an uncollected
+// probe always means a second parse, so a journal or shard written by it
+// stays valid for a run that elides.
+[[nodiscard]] bool everyTuNeedsSecondParse(const AnalysisOptions &opts);
 
 // ASTConsumer that drives the AnalyzerVisitor, then any organization
 // CheckSpec registered with ExtensionRegistry (see vycor/ext/Extensions.h).
@@ -357,6 +403,10 @@ void analyzeStaticInitHazards(const GlobalIndex &index,
 // original parse had, so every execution mode reports the same rows.
 struct AnalysisReport {
   std::vector<std::pair<std::string, TuOutcome>> tus;
+  // How many TUs this run parsed a second time for the per-TU analysis
+  // (phase 2). The rest were cleared by their phase-1 probe
+  // (check/TuProbe.h), replayed from the checkpoint, or poisoned.
+  size_t secondParses = 0;
 };
 
 // The worse of two outcomes for one TU (Indexed < Partial < Skipped <

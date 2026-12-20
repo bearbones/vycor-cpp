@@ -196,6 +196,11 @@ Semantics:
 - Runs inside `vycor-cpp check`, per TU, **after** the built-in
   ADL/CTAD analysis of that TU. The two-phase pipeline still applies: the
   `GlobalIndex` you receive was fully populated by phase 1 across all TUs.
+- While any per-TU check is registered and enabled, phase 2 parses every
+  TU. Without one, it parses only the TUs the built-in analysis can report
+  on, about half the cost on a project with few findings. An organization
+  check that needs no AST belongs in an `IndexCheck` (below), which leaves
+  that saving in place.
 - Diagnostics go through the standard check report: text
   (`location: [name] message`), JSON, and SARIF, where `name()` is the
   rule id (one rule per enabled check, `warning` level, no `helpUri`).

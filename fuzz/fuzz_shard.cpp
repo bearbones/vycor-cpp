@@ -89,6 +89,23 @@ void runIndexChecks(const GlobalIndex &index, std::vector<Diagnostic> &diags) {
   analyzeNoexceptCandidates(index, candidates, diags);
 }
 
+/// The parent's phase-2 selection: each TU's probe judged against the
+/// merged index, under every option the judgement reads.
+void evaluateProbes(const GlobalIndex &index,
+                    const std::vector<std::pair<std::string, CheckIndexPayload>>
+                        &tus) {
+  size_t needed = 0;
+  for (int variant = 0; variant < 4; ++variant) {
+    AnalysisOptions opts;
+    opts.warnSameScore = (variant & 1) != 0;
+    opts.modelConvertibility = (variant & 2) != 0;
+    const ProbeEvaluator evaluator(index, opts);
+    for (const auto &tu : tus)
+      needed += evaluator.needsAnalysis(tu.second.probe) ? 1 : 0;
+  }
+  (void)needed;
+}
+
 } // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
@@ -127,6 +144,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             }))
       (void)writeCheckIndexShard(rewritten, tus, outcomes);
     runIndexChecks(index, diags);
+    evaluateProbes(index, tus);
     break;
   }
   case 1: {

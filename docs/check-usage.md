@@ -66,6 +66,12 @@ how header order changes overload selection or deduction, see the
 ## Parallel and resumable runs
 
 Both analysis phases distribute translation units over the worker pool.
+The first phase parses every translation unit. The second parses again only
+those that can have an ADL, CTAD, or specialization-visibility finding, so a
+project with few findings costs about one parse per translation unit; `-v`
+prints the count. `callback-under-lock` and organization per-TU checks read
+every translation unit in the second phase and bring back the second parse
+for all of them.
 For a long run, supply a checkpoint to resume completed work after interruption.
 
 ```sh

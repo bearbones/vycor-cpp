@@ -50,8 +50,9 @@ constexpr char kMagic[4] = {'V', 'Y', 'C', 'J'};
 // keep a refuted function's Exit callees; exception-boundary entries.
 // v17: the unsynchronized-shared-global Diagnostic kinds renumber Custom.
 // v18: the lock-order-inversion Diagnostic kinds renumber Custom.
-// v19: staticInits carry calledUsrs.
-constexpr uint32_t kVersion = 19;
+// v19: staticInits carry calledUsrs. v20: a phase-1 contribution ends with
+// the TU's phase-2 probe.
+constexpr uint32_t kVersion = 20;
 constexpr size_t kHeaderSize = 4 + 4 + 8;
 
 constexpr uint8_t kKindAttempt = 1;
@@ -398,6 +399,80 @@ uint64_t checkStampSetHash(const std::vector<FileStamp> &stamps) {
 
 namespace {
 
+// The phase-2 probe (check/TuProbe.h): a flag, then the call facts, the
+// CTAD facts, the instantiation keys and the file hashes.
+void putStrings(std::string &out, const std::vector<std::string> &strings) {
+  putU32(out, static_cast<uint32_t>(strings.size()));
+  for (const std::string &s : strings)
+    putStr(out, s);
+}
+
+void readStrings(Reader &r, std::vector<std::string> &strings) {
+  uint32_t n = r.u32();
+  for (uint32_t i = 0; i < n && r.ok; ++i)
+    strings.push_back(r.str());
+}
+
+void encodeProbe(std::string &out, const TuProbe &probe) {
+  putU8(out, probe.collected ? 1 : 0);
+  if (!probe.collected)
+    return;
+  putU32(out, static_cast<uint32_t>(probe.calls.size()));
+  for (const TuProbe::Call &call : probe.calls) {
+    putStr(out, call.qualifiedName);
+    putStrings(out, call.resolvedParamTypes);
+    putStrings(out, call.argTypes);
+  }
+  putU32(out, static_cast<uint32_t>(probe.ctads.size()));
+  for (const TuProbe::Ctad &ctad : probe.ctads) {
+    putStr(out, ctad.templateName);
+    putStr(out, ctad.deducedType);
+  }
+  putU32(out, static_cast<uint32_t>(probe.instantiations.size()));
+  for (uint32_t key : probe.instantiations)
+    putU32(out, key);
+  putU32(out, static_cast<uint32_t>(probe.includedFiles.size()));
+  for (uint64_t hash : probe.includedFiles)
+    putU64(out, hash);
+}
+
+bool decodeProbe(Reader &r, TuProbe &probe) {
+  probe = TuProbe();
+  const uint8_t collected = r.u8();
+  if (!r.ok || collected > 1) {
+    r.ok = false;
+    return false;
+  }
+  if (!collected)
+    return true;
+  probe.collected = true;
+  uint32_t nCalls = r.u32();
+  for (uint32_t i = 0; i < nCalls && r.ok; ++i) {
+    TuProbe::Call call;
+    call.qualifiedName = r.str();
+    readStrings(r, call.resolvedParamTypes);
+    readStrings(r, call.argTypes);
+    probe.calls.push_back(std::move(call));
+  }
+  uint32_t nCtads = r.u32();
+  for (uint32_t i = 0; i < nCtads && r.ok; ++i) {
+    TuProbe::Ctad ctad;
+    ctad.templateName = r.str();
+    ctad.deducedType = r.str();
+    probe.ctads.push_back(std::move(ctad));
+  }
+  uint32_t nKeys = r.u32();
+  for (uint32_t i = 0; i < nKeys && r.ok; ++i)
+    probe.instantiations.push_back(r.u32());
+  uint32_t nFiles = r.u32();
+  for (uint32_t i = 0; i < nFiles && r.ok; ++i)
+    probe.includedFiles.push_back(r.u64());
+  // The evaluator searches both lists: whatever order the bytes hold,
+  // they are ascending afterwards.
+  probe.normalize();
+  return r.ok;
+}
+
 void encodeIndexPayload(std::string &out, const CheckIndexPayload &p) {
   putU32(out, static_cast<uint32_t>(p.overloads.size()));
   for (const auto &e : p.overloads) {
@@ -591,6 +666,7 @@ void encodeIndexPayload(std::string &out, const CheckIndexPayload &p) {
     putU32(out, st.profile);
     putU32(out, st.tu);
   }
+  encodeProbe(out, p.probe);
 }
 
 bool decodeIndexPayload(Reader &r, CheckIndexPayload &p) {
@@ -825,7 +901,7 @@ bool decodeIndexPayload(Reader &r, CheckIndexPayload &p) {
       r.ok = false;
     isa.sightings.push_back(st);
   }
-  return r.ok;
+  return decodeProbe(r, p.probe);
 }
 
 void putOutcome(std::string &out, const TuOutcome &outcome) {
@@ -1080,7 +1156,7 @@ const TuOutcome CheckCheckpoint::kCleanParse{TuStatus::Indexed, ""};
 
 bool CheckCheckpoint::replayPhase1(const std::string &tu,
                                     const FileStamp &stamp, GlobalIndex &into,
-                                    TuOutcome *outcome) const {
+                                    TuOutcome *outcome, TuProbe *probe) const {
   const Phase1Record *rec = nullptr;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1098,6 +1174,8 @@ bool CheckCheckpoint::replayPhase1(const std::string &tu,
   rec->payload.applyTo(into);
   if (outcome)
     *outcome = rec->outcome;
+  if (probe)
+    *probe = rec->payload.probe;
   return true;
 }
 
@@ -1168,8 +1246,12 @@ void CheckCheckpoint::recordAttempt(uint8_t phase, const std::string &tu,
 void CheckCheckpoint::recordPhase1(const std::string &tu,
                                     const FileStamp &stamp,
                                     const GlobalIndex &shard,
-                                    const TuOutcome &outcome) {
-  recordPhase1(tu, stamp, CheckIndexPayload::capture(shard), outcome);
+                                    const TuOutcome &outcome,
+                                    const TuProbe *probe) {
+  CheckIndexPayload payload = CheckIndexPayload::capture(shard);
+  if (probe)
+    payload.probe = *probe;
+  recordPhase1(tu, stamp, payload, outcome);
 }
 
 void CheckCheckpoint::recordPhase1(const std::string &tu,
@@ -1230,8 +1312,9 @@ namespace {
 // and keep a refuted function's Exit callees; exception-boundary entries.
 // v17: the unsynchronized-shared-global Diagnostic kinds renumber Custom.
 // v18: the lock-order-inversion Diagnostic kinds renumber Custom.
-// v19: staticInits carry calledUsrs.
-constexpr uint32_t kShardVersion = 19;
+// v19: staticInits carry calledUsrs. v20: an index payload ends with the
+// TU's phase-2 probe.
+constexpr uint32_t kShardVersion = 20;
 
 bool writeShardFile(const std::string &path, const char magic[4],
                     const std::vector<std::pair<std::string, std::string>>

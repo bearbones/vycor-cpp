@@ -70,120 +70,6 @@ void stampCheckName(std::vector<Diagnostic> &diags, size_t first,
       diags[i].checkName = name;
 }
 
-// ---- Overload-resolution heuristics ---------------------------------------
-//
-// The GlobalIndex stores parameter types as strings produced by
-// QualType::getAsString(). We don't have the original QualTypes for invisible
-// overloads, so we can't ask Clang's Sema to rank them against a call. These
-// helpers implement a conservative string-based model good enough to (a)
-// suppress the math-library false positives where unrelated overloads share
-// the same operator name and arity, (b) recognize when a call would become
-// ambiguous if an invisible overload were brought into the TU, and (c)
-// optionally consult the GlobalIndex's TypeRelationIndex to accept
-// candidates that would only be viable via an inheritance, user-defined
-// conversion, or converting-constructor conversion.
-//
-// The string-based model is intentionally coarser than Clang Sema. Known
-// limitations — documented here so future changes don't silently widen the
-// gap:
-//   - No template argument deduction: function templates (and templated
-//     ctors/conversion ops) are skipped by the indexer.
-//   - Single-hop only: A -> B -> C is not chained.
-//   - Name-based class identity: no ODR, no canonical aliasing beyond what
-//     the indexer's getCanonicalType() pass gives us.
-//   - No overload partial ordering: tied candidates are flagged via
-//     ADL_SameScore (opt-in) rather than ranked against each other.
-
-// The fixed set of builtin arithmetic type names. Kept local to the scorer
-// because the per-position score distinguishes exact-match and
-// arithmetic-convertible on the "builtin" fast path before the convertibility
-// model is consulted.
-static bool isArithmeticTypeName(llvm::StringRef normalized) noexcept {
-  return isArithmeticNormalizedType(normalized);
-}
-
-// Per-position score under either the legacy or the convertibility-model
-// scorer. Return values:
-//   2 — exact normalized match (strong preference)
-//   1 — convertible (legacy arithmetic rule, or a hit in the type relation
-//       index when `modelConvertibility` is true)
-//   0 — not convertible (filter: candidate is dropped by the caller)
-//
-// `res` is the resolved overload's parameter at the same position. We treat
-// a candidate parameter matching the resolved one as a free pass because we
-// know the resolved overload compiled against this argument — whatever
-// conversion the resolved path used must also be available here.
-static int scoreParamMatch(const std::string &arg, const std::string &cand,
-                           const std::string &res,
-                           const GlobalIndex &index,
-                           bool modelConvertibility) {
-  if (cand == arg)
-    return 2;
-  if (cand == res)
-    return 1;
-  if (isArithmeticTypeName(cand) && isArithmeticTypeName(arg))
-    return 1;
-  if (modelConvertibility &&
-      index.typeRelations().isConvertible(arg, cand))
-    return 1;
-  return 0;
-}
-
-// Score a whole parameter list against the call's argument types. Returns
-// an empty vector when the candidate is not viable (any position scored 0,
-// or arity mismatch).
-static std::vector<int>
-scoreOverload(const std::vector<std::string> &argTypes,
-              const std::vector<std::string> &resolvedParamTypes,
-              const std::vector<std::string> &candidateParamTypes,
-              const GlobalIndex &index, bool modelConvertibility) {
-  if (candidateParamTypes.size() != argTypes.size() ||
-      resolvedParamTypes.size() != argTypes.size())
-    return {};
-  std::vector<int> out;
-  out.reserve(argTypes.size());
-  for (size_t i = 0; i < argTypes.size(); ++i) {
-    int s = scoreParamMatch(argTypes[i], candidateParamTypes[i],
-                            resolvedParamTypes[i], index, modelConvertibility);
-    if (s == 0)
-      return {};
-    out.push_back(s);
-  }
-  return out;
-}
-
-// Compare two per-position score vectors and set flags describing the
-// relationship:
-//   candidateBetter = exists i where candidate[i] > resolved[i]
-//   resolvedBetter  = exists i where resolved[i]  > candidate[i]
-// The combination (candidateBetter, resolvedBetter) classifies the pair:
-//   (true,  false) → candidate Pareto-dominates   → ADL_Fallback
-//   (true,  true ) → incomparable (tied-on-some)  → ADL_Ambiguity
-//   (false, true ) → candidate strictly worse     → no diagnostic
-//   (false, false) → tied on every position       → ADL_SameScore (opt-in)
-static void compareScores(const std::vector<int> &resolvedScores,
-                          const std::vector<int> &candidateScores,
-                          bool &candidateBetter, bool &resolvedBetter) {
-  candidateBetter = false;
-  resolvedBetter = false;
-  for (size_t i = 0; i < resolvedScores.size(); ++i) {
-    if (candidateScores[i] > resolvedScores[i])
-      candidateBetter = true;
-    else if (resolvedScores[i] > candidateScores[i])
-      resolvedBetter = true;
-  }
-}
-
-// Normalize a whole parameter list in place.
-static std::vector<std::string>
-normalizeAll(const std::vector<std::string> &raw) {
-  std::vector<std::string> out;
-  out.reserve(raw.size());
-  for (const auto &s : raw)
-    out.push_back(normalizeTypeForMatching(s));
-  return out;
-}
-
 } // namespace
 
 // --- AnalyzerVisitor ---
@@ -227,6 +113,43 @@ bool AnalyzerVisitor::VisitCallExpr(clang::CallExpr *expr) {
 
   std::string qualifiedName = callee->getQualifiedNameAsString();
 
+  // The resolved callee's parameter types, and the call's argument types.
+  // IgnoreImpCasts strips the implicit conversions the compiler inserted
+  // to satisfy the resolved overload — we want the type the user wrote so
+  // that we can compare it fairly against candidate overloads.
+  const auto resolvedParamTypesOf = [&] {
+    std::vector<std::string> types;
+    for (unsigned i = 0; i < callee->getNumParams(); ++i)
+      types.push_back(callee->getParamDecl(i)->getType().getAsString());
+    return types;
+  };
+  const auto argTypesOf = [&] {
+    std::vector<std::string> types;
+    types.reserve(expr->getNumArgs());
+    for (unsigned i = 0; i < expr->getNumArgs(); ++i)
+      types.push_back(
+          expr->getArg(i)->IgnoreImpCasts()->getType().getAsString());
+    return types;
+  };
+
+  if (probe_) {
+    // What the index would be asked about this call, recorded once per
+    // distinct (name, resolved parameters, arguments).
+    TuProbe::Call call{std::move(qualifiedName), resolvedParamTypesOf(),
+                       argTypesOf()};
+    std::string key = call.qualifiedName;
+    for (const auto *types : {&call.resolvedParamTypes, &call.argTypes}) {
+      key.push_back('\x1e');
+      for (const std::string &type : *types) {
+        key += type;
+        key.push_back('\x1f');
+      }
+    }
+    if (probeKeys_.insert(std::move(key)).second)
+      probe_->calls.push_back(std::move(call));
+    return true;
+  }
+
   // Query the global index for all known overloads.
   auto overloads = index_.findOverloads(qualifiedName);
   if (overloads.size() <= 1)
@@ -234,38 +157,11 @@ bool AnalyzerVisitor::VisitCallExpr(clang::CallExpr *expr) {
 
   populateIncludedFiles();
 
-  // Collect overloads that exist in the global index but are NOT visible
-  // in this translation unit.
-  std::string calleePath = getFilePath(callee->getLocation());
-
-  // Build the resolved callee's parameter type signature for comparison.
-  std::vector<std::string> resolvedParamTypes;
-  for (unsigned i = 0; i < callee->getNumParams(); ++i)
-    resolvedParamTypes.push_back(
-        callee->getParamDecl(i)->getType().getAsString());
-
-  // Build the call-site's actual argument types. IgnoreImpCasts strips
-  // implicit conversions the compiler inserted to satisfy the resolved
-  // overload — we want the type the user wrote so that we can compare it
-  // fairly against candidate overloads.
-  std::vector<std::string> argTypes;
-  argTypes.reserve(expr->getNumArgs());
-  for (unsigned i = 0; i < expr->getNumArgs(); ++i)
-    argTypes.push_back(
-        expr->getArg(i)->IgnoreImpCasts()->getType().getAsString());
-
-  // Normalized copies for string-based matching.
-  auto argTypesN = normalizeAll(argTypes);
-  auto resolvedParamTypesN = normalizeAll(resolvedParamTypes);
-
-  // The resolved overload's scores — we know Sema picked it, so every
-  // position must be at least convertible. We pass the resolved param list
-  // in as both the "candidate" and "resolved" reference; the identity
-  // shortcut gives each position a score of 2.
-  auto resolvedScores =
-      scoreOverload(argTypesN, resolvedParamTypesN, resolvedParamTypesN,
-                    index_, opts_.modelConvertibility);
-  if (resolvedScores.empty())
+  const std::vector<std::string> resolvedParamTypes = resolvedParamTypesOf();
+  const std::vector<std::string> argTypes = argTypesOf();
+  const AdlCallShape shape =
+      prepareAdlCall(index_, opts_, resolvedParamTypes, argTypes);
+  if (!shape.viable)
     return true; // something odd with arity — bail out safely.
 
   auto buildSig = [](const std::string &qname,
@@ -281,66 +177,20 @@ bool AnalyzerVisitor::VisitCallExpr(clang::CallExpr *expr) {
   };
   std::string resolvedSig = buildSig(qualifiedName, resolvedParamTypes);
 
+  // Overloads that exist in the global index but are NOT visible in this
+  // translation unit, judged against the resolved one.
   for (const auto *entry : overloads) {
-    // Skip overloads that match the resolved callee's signature (same
-    // parameter types). These are the "same" overload even if declared in a
-    // different file.
-    if (entry->paramTypes == resolvedParamTypes)
-      continue;
-
     // Check if this overload's header is included in the current TU.
     if (isFileIncluded(entry->headerPath))
       continue;
 
-    // Arity mismatch → cannot apply to this call.
-    if (entry->paramTypes.size() !=
-        static_cast<size_t>(expr->getNumArgs()))
+    const AdlCandidateVerdict verdict =
+        classifyAdlCandidate(index_, opts_, shape, *entry);
+    if (verdict == AdlCandidateVerdict::None)
       continue;
 
-    // Rank the candidate against the call's actual argument types. An
-    // empty score vector means the candidate hit a 0 at some position (the
-    // convertibility filter) and should be dropped.
-    auto candidateParamTypesN = normalizeAll(entry->paramTypes);
-    auto candidateScores =
-        scoreOverload(argTypesN, resolvedParamTypesN, candidateParamTypesN,
-                      index_, opts_.modelConvertibility);
-    if (candidateScores.empty())
-      continue;
-
-    bool candidateBetter = false, resolvedBetter = false;
-    compareScores(resolvedScores, candidateScores, candidateBetter,
-                  resolvedBetter);
-
-    if (!candidateBetter) {
-      // Same-score path: neither Pareto-dominates. Emit ADL_SameScore only
-      // when opted in, and only when the score vectors are truly identical
-      // (strictly-worse candidates get `resolvedBetter=true` and are dropped
-      // silently below as before).
-      if (opts_.warnSameScore && !resolvedBetter &&
-          candidateScores == resolvedScores &&
-          entry->paramTypes != resolvedParamTypes) {
-        std::string candidateSig =
-            buildSig(entry->qualifiedName, entry->paramTypes);
-        Diagnostic diag;
-        diag.kind = Diagnostic::ADL_SameScore;
-        diag.callLocation = formatLocation(callBeginLoc(expr));
-        diag.scope = enclosingScope(expr);
-        diag.resolvedDecl = resolvedSig;
-        diag.betterDecl = candidateSig;
-        diag.missingHeader = entry->headerPath;
-        diag.message =
-            "Same-score ADL candidate: " + candidateSig + " exists in " +
-            entry->headerPath +
-            " but is not visible here. It ties the resolved overload " +
-            resolvedSig +
-            " on every argument position — inclusion order silently decides "
-            "which one the compiler picks.";
-        diagnostics_.push_back(std::move(diag));
-      }
-      continue; // not Pareto-better: nothing more to say on this candidate
-    }
-
-    std::string candidateSig = buildSig(entry->qualifiedName, entry->paramTypes);
+    std::string candidateSig =
+        buildSig(entry->qualifiedName, entry->paramTypes);
 
     Diagnostic diag;
     diag.callLocation = formatLocation(callBeginLoc(expr));
@@ -349,7 +199,20 @@ bool AnalyzerVisitor::VisitCallExpr(clang::CallExpr *expr) {
     diag.betterDecl = candidateSig;
     diag.missingHeader = entry->headerPath;
 
-    if (!resolvedBetter) {
+    switch (verdict) {
+    case AdlCandidateVerdict::None:
+      break;
+    case AdlCandidateVerdict::SameScore:
+      diag.kind = Diagnostic::ADL_SameScore;
+      diag.message =
+          "Same-score ADL candidate: " + candidateSig + " exists in " +
+          entry->headerPath +
+          " but is not visible here. It ties the resolved overload " +
+          resolvedSig +
+          " on every argument position — inclusion order silently decides "
+          "which one the compiler picks.";
+      break;
+    case AdlCandidateVerdict::Fallback:
       // Candidate Pareto-dominates resolved → fragile fallback.
       diag.kind = Diagnostic::ADL_Fallback;
       diag.message =
@@ -358,7 +221,8 @@ bool AnalyzerVisitor::VisitCallExpr(clang::CallExpr *expr) {
           " but is not visible here. The current call resolves to " +
           resolvedSig + ". Include " + entry->headerPath +
           " or explicitly qualify the call.";
-    } else {
+      break;
+    case AdlCandidateVerdict::Ambiguity:
       // Each overload wins at some position → including the candidate's
       // header would make this call ambiguous.
       diag.kind = Diagnostic::ADL_Ambiguity;
@@ -367,6 +231,7 @@ bool AnalyzerVisitor::VisitCallExpr(clang::CallExpr *expr) {
           entry->headerPath +
           " but is not visible here. Including it would make the call to " +
           resolvedSig + " an ambiguous overload resolution.";
+      break;
     }
 
     diagnostics_.push_back(std::move(diag));
@@ -406,6 +271,16 @@ bool AnalyzerVisitor::VisitVarDecl(clang::VarDecl *decl) {
         return true;
 
       std::string templateName = templateDecl->getQualifiedNameAsString();
+
+      if (probe_) {
+        TuProbe::Ctad ctad{std::move(templateName), type.getAsString()};
+        std::string key = ctad.templateName;
+        key.push_back('\x1d');
+        key += ctad.deducedType;
+        if (probeKeys_.insert(std::move(key)).second)
+          probe_->ctads.push_back(std::move(ctad));
+        return true;
+      }
 
       // Query global index for deduction guides.
       auto guides = index_.findDeductionGuides(templateName);
@@ -457,6 +332,18 @@ void AnalyzerVisitor::populateIncludedFiles() const {
   for (auto it = sm_.fileinfo_begin(); it != sm_.fileinfo_end(); ++it) {
     includedFiles_.insert(absoluteFileName(sm_, it->first.getName()));
   }
+}
+
+void AnalyzerVisitor::finishProbe() {
+  if (!probe_)
+    return;
+  // The files are only ever compared against what the probe recorded.
+  if (!probe_->recordedNothing())
+    for (auto it = sm_.fileinfo_begin(); it != sm_.fileinfo_end(); ++it)
+      probe_->includedFiles.push_back(
+          TuProbe::fileHash(absoluteFileName(sm_, it->first.getName())));
+  probe_->normalize();
+  probe_->collected = true;
 }
 
 bool AnalyzerVisitor::isFileIncluded(const std::string &path) const {
@@ -562,6 +449,23 @@ bool AnalyzerVisitor::VisitClassTemplateDecl(clang::ClassTemplateDecl *decl) {
   if (!opts_.enableSpecializationDiag || !astContext_)
     return true;
 
+  if (probe_) {
+    // Every redeclaration lists the same specializations: once per
+    // template.
+    if (!probedTemplates_.insert(decl->getCanonicalDecl()).second)
+      return true;
+    std::string name;
+    for (auto *spec : decl->specializations()) {
+      if (spec->getSpecializationKind() != clang::TSK_ImplicitInstantiation)
+        continue;
+      if (name.empty())
+        name = decl->getQualifiedNameAsString();
+      probe_->instantiations.push_back(TuProbe::instantiationKey(
+          name, formatTemplateArgs(spec->getTemplateArgs(), *astContext_)));
+    }
+    return true;
+  }
+
   auto known = index_.findSpecializations(decl->getQualifiedNameAsString());
   if (known.empty())
     return true;
@@ -606,6 +510,42 @@ bool AnalyzerVisitor::VisitClassTemplateDecl(clang::ClassTemplateDecl *decl) {
     }
   }
   return true;
+}
+
+void collectTuProbe(clang::ASTContext &context, const AnalysisOptions &opts,
+                    TuProbe &probe) {
+  probe = TuProbe();
+  // In probe mode the visitor reads neither the index nor the sink.
+  GlobalIndex noIndex;
+  std::vector<Diagnostic> noDiagnostics;
+  AnalyzerVisitor visitor(noIndex, context.getSourceManager(), noDiagnostics,
+                          opts);
+  visitor.setASTContext(&context);
+  visitor.setProbe(&probe);
+  if (opts.enableAdlDiag || opts.enableCtadDiag ||
+      opts.enableSpecializationDiag)
+    visitor.TraverseDecl(context.getTranslationUnitDecl());
+  visitor.finishProbe();
+}
+
+std::function<void(clang::ASTContext &)>
+probeCollector(const AnalysisOptions &opts, TuProbe &probe) {
+  // The hook is copied into every action the factory creates: the count is
+  // shared by the copies.
+  auto parses = std::make_shared<unsigned>(0);
+  return [&opts, &probe, parses](clang::ASTContext &context) {
+    if ((*parses)++ == 0)
+      collectTuProbe(context, opts, probe);
+    else
+      probe = TuProbe();
+  };
+}
+
+bool everyTuNeedsSecondParse(const AnalysisOptions &opts) {
+  return !opts.elideSecondParse || opts.enableCallbackUnderLockDiag ||
+         !ExtensionRegistry::instance()
+              .createChecks(opts.disabledChecks)
+              .empty();
 }
 
 // --- AnalyzerConsumer ---
@@ -1505,6 +1445,21 @@ runAnalysis(const clang::tooling::CompilationDatabase &compDb,
       sourceFiles.size(), TuOutcome{TuStatus::Skipped, "no outcome reported"});
   std::vector<bool> noted(sourceFiles.size(), false);
   std::mutex outcomeMutex;
+  // Each TU's phase-2 probe (check/TuProbe.h), filled by whatever produced
+  // its phase-1 contribution: the parse, a worker's shard, or the journal.
+  // A TU's slot is written by its own task only.
+  std::vector<TuProbe> probes(sourceFiles.size());
+  const bool everyTuNeedsItsAst = everyTuNeedsSecondParse(opts);
+  auto indexerFor = [&](GlobalIndex &target, TuProbe &probe) {
+    auto factory = std::make_unique<IndexerActionFactory>(
+        target, opts.enableOdrDiag,
+        opts.enableStaticInitOrderDiag || opts.enableExceptionEscapeDiag,
+        opts.enableAbiLayoutDiag, opts.collectNoexceptFacts(),
+        opts.enableIsaLeakDiag);
+    if (!everyTuNeedsItsAst)
+      factory->setAfterIndexing(probeCollector(opts, probe));
+    return factory;
+  };
   auto noteOutcome = [&](const std::string &file, const TuOutcome &outcome) {
     auto slot = slotFor.find(file);
     if (slot == slotFor.end())
@@ -1615,7 +1570,8 @@ runAnalysis(const clang::tooling::CompilationDatabase &compDb,
   for (const auto &file : sourceFiles) {
     const FileStamp *st = ckpt ? stampFor[file] : nullptr;
     TuOutcome replayedOutcome;
-    if (ckpt && ckpt->replayPhase1(file, *st, index, &replayedOutcome)) {
+    if (ckpt && ckpt->replayPhase1(file, *st, index, &replayedOutcome,
+                                   &probes[slotFor[file]])) {
       noteOutcome(file, replayedOutcome);
       ++replayed1;
       continue;
@@ -1665,6 +1621,8 @@ runAnalysis(const clang::tooling::CompilationDatabase &compDb,
                     ckpt->recordPhase1(tu, *it->second, payload,
                                        shardOutcome);
                 }
+                if (auto slot = slotFor.find(tu); slot != slotFor.end())
+                  probes[slot->second] = payload.probe;
                 payload.applyTo(index);
               },
               [&](const std::string &tu, const TuOutcome &outcome) {
@@ -1689,26 +1647,17 @@ runAnalysis(const clang::tooling::CompilationDatabase &compDb,
         // takes the process down, the next resume can see it happened.
         ckpt->recordAttempt(CheckCheckpoint::kPhaseIndex, file, *st);
         GlobalIndex shard;
+        TuProbe &probe = probes[slotFor[file]];
         auto tool = vycor::makeClangTool(compDb, {file});
-        IndexerActionFactory factory(shard, opts.enableOdrDiag,
-                                     opts.enableStaticInitOrderDiag ||
-                                         opts.enableExceptionEscapeDiag,
-                                     opts.enableAbiLayoutDiag,
-                                     opts.collectNoexceptFacts(),
-                                     opts.enableIsaLeakDiag);
-        TuOutcome outcome = outcomeForToolStatus(tool.run(&factory));
+        auto factory = indexerFor(shard, probe);
+        TuOutcome outcome = outcomeForToolStatus(tool.run(factory.get()));
         noteOutcome(file, outcome);
-        ckpt->recordPhase1(file, *st, shard, outcome);
+        ckpt->recordPhase1(file, *st, shard, outcome, &probe);
         index.absorb(shard);
       } else {
         auto tool = vycor::makeClangTool(compDb, {file});
-        IndexerActionFactory factory(index, opts.enableOdrDiag,
-                                     opts.enableStaticInitOrderDiag ||
-                                         opts.enableExceptionEscapeDiag,
-                                     opts.enableAbiLayoutDiag,
-                                     opts.collectNoexceptFacts(),
-                                     opts.enableIsaLeakDiag);
-        noteOutcome(file, outcomeForToolStatus(tool.run(&factory)));
+        auto factory = indexerFor(index, probes[slotFor[file]]);
+        noteOutcome(file, outcomeForToolStatus(tool.run(factory.get())));
       }
     });
   }
@@ -1828,8 +1777,17 @@ runAnalysis(const clang::tooling::CompilationDatabase &compDb,
   // completion order. A phase-2 record is only valid while the WHOLE
   // contributing file set is unchanged: one edited TU can add overloads
   // that change another TU's diagnostics.
+  //
+  // Only the TUs the analyzer could report on are parsed again. A check
+  // that reads the AST itself (callback-under-lock, an organization's
+  // per-TU checks) needs every TU; otherwise a TU's phase-1 probe, judged
+  // against the complete index, says whether AnalyzerVisitor could emit
+  // anything for it (check/TuProbe.h). A TU it clears has, by that, an
+  // empty phase-2 result and the outcome its phase-1 parse already
+  // reported.
   const uint64_t setHash = ckpt ? checkStampSetHash(contributing) : 0;
   std::vector<std::vector<Diagnostic>> perFile(sourceFiles.size());
+  const ProbeEvaluator probeEvaluator(index, opts);
 
   std::vector<std::string> toAnalyze;
   size_t replayed2 = 0;
@@ -1846,9 +1804,19 @@ runAnalysis(const clang::tooling::CompilationDatabase &compDb,
     }
     if (ckpt && skipExhausted(CheckCheckpoint::kPhaseAnalyze, file, *st))
       continue;
+    const size_t slot = slotFor[file];
+    if (!everyTuNeedsItsAst && !probeEvaluator.needsAnalysis(probes[slot])) {
+      // Journaled as the analyzer's (empty) result, so a resume replays
+      // it like any other phase-2 record.
+      if (ckpt)
+        ckpt->recordPhase2(file, *st, setHash, {}, outcomes[slot]);
+      continue;
+    }
     toAnalyze.push_back(file);
   }
-  if (isolate) {
+  if (isolate && toAnalyze.empty()) {
+    // Nothing to hand to analyze workers.
+  } else if (isolate) {
     // Hand the merged index to the analyze workers through a file in the
     // shard directory. If it can't be written, degrade to in-process.
     llvm::SmallString<160> indexPath(shardDir);
@@ -1960,6 +1928,7 @@ runAnalysis(const clang::tooling::CompilationDatabase &compDb,
   }
 
   if (reportOut) {
+    reportOut->secondParses = toAnalyze.size();
     reportOut->tus.clear();
     for (size_t i = 0; i < sourceFiles.size(); ++i)
       reportOut->tus.emplace_back(sourceFiles[i], outcomes[i]);
