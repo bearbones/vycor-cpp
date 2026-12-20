@@ -476,7 +476,10 @@ handleGraphSummary(const llvm::json::Object & /*args*/,
     llvm::json::Array out;
     for (auto &p : v) {
       llvm::json::Object e;
-      e["qualifiedName"] = p.first;
+      // An owned copy: a json::Value built from a StringRef borrows it,
+      // and the payload (and its cached copy) must not point into the
+      // graph.
+      e["qualifiedName"] = p.first.str();
       e["count"] = static_cast<int64_t>(p.second);
       out.push_back(llvm::json::Value(std::move(e)));
     }

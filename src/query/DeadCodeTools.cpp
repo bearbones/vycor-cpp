@@ -174,7 +174,11 @@ static llvm::json::Value handleAnalyzeDeadCode(const llvm::json::Object &args,
       return a.file < b.file;
     if (a.line != b.line)
       return a.line < b.line;
-    return a.key() < b.key();
+    if (a.key() != b.key())
+      return a.key() < b.key();
+    // Two display names can share one node (a name that is another
+    // node's usr); the name keeps the order total.
+    return *a.name < *b.name;
   };
   auto toJson = [](const Entry &e) {
     llvm::json::Object entry;

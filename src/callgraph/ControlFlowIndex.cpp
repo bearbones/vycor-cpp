@@ -647,8 +647,12 @@ ControlFlowIndex::contextForEdge(const std::string &callSite,
   const auto callerId = findId(callerUsr);
   if (!callerId)
     return std::nullopt;
-  const auto hopCallee =
-      isValidUtf8(calleeUsr) ? findId(calleeUsr) : std::nullopt;
+  // kNoString when the index holds no such callee: no record's callee
+  // has that id.
+  SId hopCallee = kNoString;
+  if (isValidUtf8(calleeUsr))
+    if (const auto id = findId(calleeUsr))
+      hopCallee = *id;
   // Deterministic choice: prefer the hop's callee, then the smallest
   // callee usr, then the TU that recorded the context (two TUs can see
   // one header call site under different macro state), then the caller
@@ -657,8 +661,8 @@ ControlFlowIndex::contextForEdge(const std::string &callSite,
     return se.tuPath != kNoString ? stringOf(se.tuPath) : std::string();
   };
   const auto before = [&](const StoredContext &a, const StoredContext &b) {
-    const bool am = hopCallee && a.callee == *hopCallee;
-    const bool bm = hopCallee && b.callee == *hopCallee;
+    const bool am = a.callee == hopCallee;
+    const bool bm = b.callee == hopCallee;
     if (am != bm)
       return am;
     if (a.callee != b.callee) {
