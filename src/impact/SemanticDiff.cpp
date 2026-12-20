@@ -18,6 +18,7 @@
 #include "vycor/callgraph/Utf8.h"
 #include "vycor/query/Serialize.h"
 
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringRef.h"
 
 #include <algorithm>
@@ -181,18 +182,29 @@ IdentityTable IdentityTable::build(const CallGraph &graph) {
 
   // Byte offsets: every usr the graph mentions — node or edge endpoint —
   // in usr order, so the ordinals and the groups are order-independent.
-  std::vector<std::string> mentioned;
-  for (const CallGraphNode *n : graph.allNodes()) {
-    mentioned.push_back(n->usr);
-    for (const CallGraphEdge &e : graph.calleesOf(n->usr))
-      mentioned.push_back(e.calleeUsr);
+  // Collected by id (a usr is one interned string), so each is listed
+  // once and no edge is resolved to strings to find its callee.
+  std::vector<const std::string *> mentioned;
+  {
+    const StringInterner &interner = graph.interner();
+    llvm::DenseSet<StringInterner::Id> seen;
+    std::vector<CallGraph::EdgeRef> refs;
+    graph.forEachNode(
+        [&](StringInterner::Id usrId, const CallGraphNode &node) {
+          if (seen.insert(usrId).second)
+            mentioned.push_back(&node.usr);
+          graph.calleeRefsOf(usrId, refs);
+          for (const CallGraph::EdgeRef &ref : refs)
+            if (seen.insert(ref.callee).second)
+              mentioned.push_back(&interner.resolve(ref.callee));
+        });
   }
-  std::sort(mentioned.begin(), mentioned.end());
-  mentioned.erase(std::unique(mentioned.begin(), mentioned.end()),
-                  mentioned.end());
+  std::sort(mentioned.begin(), mentioned.end(),
+            [](const std::string *a, const std::string *b) { return *a < *b; });
   std::map<std::string, std::set<unsigned long long>> offsetsByGroup;
   std::vector<std::pair<std::string, std::vector<LocationFragment>>> located;
-  for (const std::string &usr : mentioned) {
+  for (const std::string *mention : mentioned) {
+    const std::string &usr = *mention;
     if (t.keyByUsr_.count(usr))
       continue;
     auto frags = locationFragments(usr);
@@ -630,7 +642,8 @@ void collectSide(const DiffSide &side, const IdentityTable &identity,
                  const ContextSignatures *contexts, FnMap &functions,
                  RelMap &relationships,
                  std::map<std::string, size_t> &withheld) {
-  for (const CallGraphNode *n : nodesByUsr(side.graph)) {
+  const std::vector<const CallGraphNode *> nodes = nodesByUsr(side.graph);
+  for (const CallGraphNode *n : nodes) {
     const std::string &key = identity.keyOf(n->usr);
     if (identity.isAmbiguous(key))
       continue;
@@ -648,14 +661,16 @@ void collectSide(const DiffSide &side, const IdentityTable &identity,
   auto groupOf = [&](const std::string &key) {
     return identity.groupOf(key);
   };
-  for (const CallGraphNode *n : nodesByUsr(side.graph)) {
+  for (const CallGraphNode *n : nodes) {
+    // Every edge of a node's own usr has that usr as its caller.
+    const std::string &callerKey = identity.keyOf(n->usr);
+    const bool callerAmbiguous = identity.isAmbiguous(callerKey);
     for (const CallGraphEdge &e : side.graph.calleesOf(n->usr)) {
-      const std::string &callerKey = identity.keyOf(e.callerUsr);
-      const std::string &calleeKey = identity.keyOf(e.calleeUsr);
-      if (identity.isAmbiguous(callerKey)) {
+      if (callerAmbiguous) {
         ++withheld[groupOf(callerKey)];
         continue;
       }
+      const std::string &calleeKey = identity.keyOf(e.calleeUsr);
       if (identity.isAmbiguous(calleeKey)) {
         ++withheld[groupOf(calleeKey)];
         continue;
