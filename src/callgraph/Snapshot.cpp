@@ -146,21 +146,25 @@ struct Reader {
   }
 
   uint32_t u32() {
-    if (!need(4))
+    if (LLVM_UNLIKELY(!need(4)))
       return 0;
-    uint32_t v = 0;
-    for (int i = 0; i < 4; ++i)
-      v |= static_cast<uint32_t>(static_cast<uint8_t>(*p++)) << (8 * i);
+    const uint32_t v = llvm::support::endian::read32le(p);
+    p += 4;
     return v;
   }
 
   uint64_t u64() {
-    if (!need(8))
+    if (LLVM_UNLIKELY(!need(8)))
       return 0;
-    uint64_t v = 0;
-    for (int i = 0; i < 8; ++i)
-      v |= static_cast<uint64_t>(static_cast<uint8_t>(*p++)) << (8 * i);
+    const uint64_t v = llvm::support::endian::read64le(p);
+    p += 8;
     return v;
+  }
+
+  /// Step over `n` bytes.
+  void skip(uint64_t n) {
+    if (need(n))
+      p += n;
   }
 
   /// Raw bytes of the given length.
@@ -1069,6 +1073,25 @@ std::optional<SnapshotData> SnapshotIO::load(const std::string &path,
       // per-node contributor lists (skipped over on a read-only load: they
       // exist for removeTU/absorb only, and were ~12 us per node — 1.2 s of
       // a 5.3 s load on the 938-TU testbed).
+      // The per-TU lists of a contributor id, found once per TU: the maps
+      // never move a mapped vector.
+      std::vector<std::vector<SId> *> tuNodeLists;
+      std::vector<std::vector<size_t> *> tuEdgeLists;
+      if (mutableLoad) {
+        tuNodeLists.assign(internedCount, nullptr);
+        tuEdgeLists.assign(internedCount, nullptr);
+      }
+      auto tuNodesOf = [&](SId tuId) -> std::vector<SId> & {
+        if (!tuNodeLists[tuId])
+          tuNodeLists[tuId] = &g.tuNodes_[tuId];
+        return *tuNodeLists[tuId];
+      };
+      auto tuEdgesOf = [&](SId tuId) -> std::vector<size_t> & {
+        if (!tuEdgeLists[tuId])
+          tuEdgeLists[tuId] = &g.tuEdges_[tuId];
+        return *tuEdgeLists[tuId];
+      };
+
       uint32_t nodeCount = r.count();
       g.nodes_.reserve(nodeCount);
       if (mutableLoad)
@@ -1089,18 +1112,27 @@ std::optional<SnapshotData> SnapshotIO::load(const std::string &path,
           break;
         node.usr = g.interner_.resolve(nameId);
         node.qualifiedName = g.interner_.resolve(displayId);
-        // Rebuild the disambiguation index (no extra serialization needed).
-        auto &candidates = g.byName_[displayId];
-        if (std::find(candidates.begin(), candidates.end(), nameId) ==
-            candidates.end())
-          candidates.push_back(nameId);
-        g.nodes_.emplace(nameId, std::move(node));
+        // Rebuild the disambiguation index (no extra serialization
+        // needed): a usr enters its display name's list when its node is
+        // installed, so the list holds each usr once.
+        if (g.nodes_.emplace(nameId, std::move(node)).second)
+          g.byName_[displayId].push_back(nameId);
+        if (!mutableLoad) {
+          r.skip(uint64_t(contribCount) * 4);
+          continue;
+        }
+        if (contribCount == 0)
+          continue;
+        // Saved ascending, so each id lands at the end of the set.
+        std::set<SId> &contributors = g.nodeContributors_[nameId];
         for (uint32_t c = 0; r.ok && c < contribCount; ++c) {
           SId tuId = gid(r.u32());
-          if (!r.ok || !mutableLoad)
-            continue;
-          if (g.nodeContributors_[nameId].insert(tuId).second)
-            g.tuNodes_[tuId].push_back(nameId);
+          if (!r.ok)
+            break;
+          const size_t before = contributors.size();
+          contributors.insert(contributors.end(), tuId);
+          if (contributors.size() != before)
+            tuNodesOf(tuId).push_back(nameId);
         }
       }
 
@@ -1110,8 +1142,6 @@ std::optional<SnapshotData> SnapshotIO::load(const std::string &path,
       // rebuilding edgeIndex_/outEdges_/inEdges_/tuEdges_ as we go. Saved
       // edges are all live, so refs == 0 marks a corrupt record.
       uint32_t edgeCount = r.count();
-      g.outEdges_.reserve(std::min(nodeCount, edgeCount));
-      g.inEdges_.reserve(std::min(nodeCount, edgeCount));
       if (mutableLoad)
         g.edgeIndex_.reserve(edgeCount);
       for (uint32_t i = 0; r.ok && i < edgeCount; ++i) {
@@ -1130,17 +1160,55 @@ std::optional<SnapshotData> SnapshotIO::load(const std::string &path,
         if (!r.ok)
           break;
         size_t idx = g.edges_.size();
-        g.outEdges_[se.caller].push_back(idx);
-        g.inEdges_[se.callee].push_back(idx);
         if (mutableLoad)
           g.edgeIndex_.emplace(CallGraph::keyOf(se), idx);
         g.edges_.push_back(se);
         ++g.liveEdgeCount_;
+        if (!mutableLoad) {
+          r.skip(uint64_t(contribCount) * 4);
+          continue;
+        }
         for (uint32_t c = 0; r.ok && c < contribCount; ++c) {
           SId tuId = gid(r.u32());
-          if (r.ok && mutableLoad)
-            g.tuEdges_[tuId].push_back(idx);
+          if (r.ok)
+            tuEdgesOf(tuId).push_back(idx);
         }
+      }
+
+      // The adjacency lists, one endpoint id at a time: a counting sort
+      // groups the edge indices by id (ascending within an id, which is
+      // the stored order), so each list is inserted once at its final
+      // size.
+      if (r.ok) {
+        const size_t loaded = g.edges_.size();
+        std::vector<uint32_t> start;
+        std::vector<uint32_t> grouped(loaded);
+        auto buildLists = [&](CallGraph::EdgeLists &lists, auto endpointOf) {
+          start.assign(size_t(internedCount) + 1, 0);
+          for (const CallGraph::StoredEdge &se : g.edges_)
+            ++start[size_t(endpointOf(se)) + 1];
+          size_t distinct = 0;
+          for (uint32_t id = 0; id < internedCount; ++id) {
+            distinct += start[size_t(id) + 1] != 0;
+            start[size_t(id) + 1] += start[id];
+          }
+          for (size_t idx = 0; idx < loaded; ++idx)
+            grouped[start[endpointOf(g.edges_[idx])]++] =
+                static_cast<uint32_t>(idx);
+          lists.reserve(distinct);
+          // start[id] is now the end of id's group.
+          uint32_t begin = 0;
+          for (uint32_t id = 0; id < internedCount; ++id) {
+            const uint32_t end = start[id];
+            if (end != begin)
+              lists[id].assign(grouped.begin() + begin, grouped.begin() + end);
+            begin = end;
+          }
+        };
+        buildLists(g.outEdges_,
+                   [](const CallGraph::StoredEdge &se) { return se.caller; });
+        buildLists(g.inEdges_,
+                   [](const CallGraph::StoredEdge &se) { return se.callee; });
       }
 
       mark("edges");
