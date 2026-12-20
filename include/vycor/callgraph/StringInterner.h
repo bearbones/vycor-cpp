@@ -65,8 +65,12 @@ public:
     const auto hash = hashText(s);
     {
       std::shared_lock lock(mutex_);
-      if (auto id = findLocked(s, hash))
-        return *id;
+      // A table installed unindexed is indexed by its first intern, under
+      // the write lock below, rather than scanned here on every call.
+      const bool unindexed = index_.empty() && !strings_.empty();
+      if (!unindexed)
+        if (auto id = findLocked(s, hash))
+          return *id;
     }
     std::unique_lock lock(mutex_);
     return internLocked(s, hash);

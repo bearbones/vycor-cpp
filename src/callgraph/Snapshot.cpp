@@ -1338,6 +1338,7 @@ std::optional<SnapshotData> SnapshotIO::load(const std::string &path,
       };
 
       std::lock_guard<std::mutex> lock(cf.mutex_);
+      cf.absorbOnly_ = absorbOnly;
 
       // Set tables were saved in full table order (entry 0 = the seeded empty
       // set), so clear the constructor's seed and refill: stored indices need
@@ -1961,7 +1962,8 @@ SnapshotIO::merge(const std::vector<std::string> &inputPaths,
     // earlier snapshot (e.g. a diamond dependency in a build graph), skip
     // absorbing its indexes so edges, contexts, and channel sites are
     // never double-counted.
-    // Its sections are not decoded, but a damaged input still fails the
+    // Nothing of it is merged, so its sections are not decoded; their
+    // checksums are verified, so a file damaged on disk still fails the
     // merge.
     if (!snap->meta.files.empty() && newTusInShard == 0) {
       std::string why;
@@ -1981,6 +1983,17 @@ SnapshotIO::merge(const std::vector<std::string> &inputPaths,
     auto full = SnapshotIO::load(path, &fullStats, mode, kSectionAll);
     if (!full)
       return cannotLoad(path, fullStats.error);
+    // The TU bookkeeping above came from the first read of the file.
+    const auto sameFiles = [](const std::vector<FileStamp> &a,
+                              const std::vector<FileStamp> &b) {
+      return a.size() == b.size() &&
+             std::equal(a.begin(), a.end(), b.begin(),
+                        [](const FileStamp &x, const FileStamp &y) {
+                          return x.path == y.path;
+                        });
+    };
+    if (!sameFiles(full->meta.files, snap->meta.files))
+      return cannotLoad(path, "the file changed while it was being merged");
 
     if (!overlapping.empty()) {
       full->graph.removeTUs(overlapping);

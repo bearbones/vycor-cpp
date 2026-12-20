@@ -458,6 +458,12 @@ private:
   std::unordered_map<SId, std::vector<size_t>> byTu_;
   std::vector<size_t> noProvenance_;
   size_t liveCount_ = 0;
+  // Set by a LoadMode::AbsorbOnly snapshot load: only the records, the
+  // string table and the set tables were built, so the index is good as
+  // the argument of absorb and for nothing else. Lookups and mutation
+  // are a contract violation (asserted; mutation is ignored in release,
+  // lookups find nothing).
+  bool absorbOnly_ = false;
 };
 
 class PchCache;
