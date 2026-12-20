@@ -20,6 +20,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -357,25 +358,36 @@ private:
   struct EdgeKey {
     SId caller, callee, callSite;
     uint8_t kind, confidence, execContext;
+    // 0 for every edge's key. The dedup map's empty and tombstone keys
+    // carry 1 and 2 here, so no stored field value, whatever a snapshot
+    // holds, can equal them.
+    uint8_t vacancy;
     uint32_t indirectionDepth;
     bool operator==(const EdgeKey &o) const {
       return caller == o.caller && callee == o.callee &&
              callSite == o.callSite && kind == o.kind &&
              confidence == o.confidence && execContext == o.execContext &&
-             indirectionDepth == o.indirectionDepth;
+             vacancy == o.vacancy && indirectionDepth == o.indirectionDepth;
     }
   };
-  struct EdgeKeyHash {
-    size_t operator()(const EdgeKey &k) const {
-      size_t h = std::hash<uint64_t>{}(
-          (static_cast<uint64_t>(k.caller) << 32) | k.callee);
-      h ^= std::hash<uint64_t>{}(
-               (static_cast<uint64_t>(k.callSite) << 32) |
-               (static_cast<uint64_t>(k.kind) << 16) |
-               (static_cast<uint64_t>(k.confidence) << 8) | k.execContext) +
-           0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
-      return h ^ k.indirectionDepth;
+  struct EdgeKeyInfo {
+    static EdgeKey getEmptyKey() { return {0, 0, 0, 0, 0, 0, 1, 0}; }
+    static EdgeKey getTombstoneKey() { return {0, 0, 0, 0, 0, 0, 2, 0}; }
+    static unsigned getHashValue(const EdgeKey &k) {
+      // The table masks the low bits, so every field is folded through a
+      // 64-bit finalizer.
+      uint64_t h = (static_cast<uint64_t>(k.caller) << 32) | k.callee;
+      h *= 0x9e3779b97f4a7c15ull;
+      h ^= (static_cast<uint64_t>(k.callSite) << 32) | k.indirectionDepth;
+      h *= 0xbf58476d1ce4e5b9ull;
+      h ^= (static_cast<uint64_t>(k.kind) << 16) |
+           (static_cast<uint64_t>(k.confidence) << 8) | k.execContext;
+      h ^= h >> 31;
+      h *= 0x94d049bb133111ebull;
+      h ^= h >> 29;
+      return static_cast<unsigned>(h);
     }
+    static bool isEqual(const EdgeKey &a, const EdgeKey &b) { return a == b; }
   };
 
   static EdgeKey keyOf(const StoredEdge &se) {
@@ -385,8 +397,39 @@ private:
             static_cast<uint8_t>(se.kind),
             static_cast<uint8_t>(se.confidence),
             static_cast<uint8_t>(se.execContext),
+            0,
             se.indirectionDepth};
   }
+
+  // The TUs that registered a node: ascending, unique. A bake's node has
+  // one contributor, so the first ids are stored inline.
+  class ContributorSet {
+  public:
+    /// Whether `id` was added (false when it was already present).
+    bool insert(SId id) {
+      if (ids_.empty() || ids_.back() < id) {
+        ids_.push_back(id);
+        return true;
+      }
+      auto it = std::lower_bound(ids_.begin(), ids_.end(), id);
+      if (*it == id)
+        return false;
+      ids_.insert(it, id);
+      return true;
+    }
+    void erase(SId id) {
+      auto it = std::lower_bound(ids_.begin(), ids_.end(), id);
+      if (it != ids_.end() && *it == id)
+        ids_.erase(it);
+    }
+    [[nodiscard]] bool empty() const noexcept { return ids_.empty(); }
+    [[nodiscard]] size_t size() const noexcept { return ids_.size(); }
+    [[nodiscard]] const SId *begin() const noexcept { return ids_.begin(); }
+    [[nodiscard]] const SId *end() const noexcept { return ids_.end(); }
+
+  private:
+    llvm::SmallVector<SId, 2> ids_;
+  };
 
   CallGraphEdge materialize(const EdgeRef &r) const;
 
@@ -419,7 +462,7 @@ private:
   // deque, not vector: indices into this container are held by the maps
   // below and must stay stable across growth (see class comment).
   std::deque<StoredEdge> edges_;
-  std::unordered_map<EdgeKey, size_t, EdgeKeyHash> edgeIndex_;
+  llvm::DenseMap<EdgeKey, size_t, EdgeKeyInfo> edgeIndex_;
   using EdgeLists = llvm::DenseMap<uint64_t, llvm::SmallVector<size_t, 1>>;
   EdgeLists outEdges_;
   EdgeLists inEdges_;
@@ -437,7 +480,7 @@ private:
 
   // Per-TU provenance tracking for incremental re-indexing.
   std::unordered_map<SId, std::vector<size_t>> tuEdges_;
-  std::unordered_map<SId, std::set<SId>> nodeContributors_;
+  std::unordered_map<SId, ContributorSet> nodeContributors_;
   // Reverse of nodeContributors_: TU -> node ids it contributed (appended on
   // first contribution only). Lets removeTU visit exactly the TU's own
   // nodes instead of scanning every node in the graph.

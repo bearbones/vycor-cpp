@@ -1123,15 +1123,10 @@ std::optional<SnapshotData> SnapshotIO::load(const std::string &path,
         }
         if (contribCount == 0)
           continue;
-        // Saved ascending, so each id lands at the end of the set.
-        std::set<SId> &contributors = g.nodeContributors_[nameId];
+        CallGraph::ContributorSet &contributors = g.nodeContributors_[nameId];
         for (uint32_t c = 0; r.ok && c < contribCount; ++c) {
           SId tuId = gid(r.u32());
-          if (!r.ok)
-            break;
-          const size_t before = contributors.size();
-          contributors.insert(contributors.end(), tuId);
-          if (contributors.size() != before)
+          if (r.ok && contributors.insert(tuId))
             tuNodesOf(tuId).push_back(nameId);
         }
       }
@@ -1161,7 +1156,7 @@ std::optional<SnapshotData> SnapshotIO::load(const std::string &path,
           break;
         size_t idx = g.edges_.size();
         if (mutableLoad)
-          g.edgeIndex_.emplace(CallGraph::keyOf(se), idx);
+          g.edgeIndex_.try_emplace(CallGraph::keyOf(se), idx);
         g.edges_.push_back(se);
         ++g.liveEdgeCount_;
         if (!mutableLoad) {
