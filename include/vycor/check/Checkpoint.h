@@ -114,6 +114,11 @@ struct CheckIndexPayload {
   std::vector<std::pair<std::string, std::string>> baseEdges;
   std::vector<std::pair<std::string, std::string>> ctorEdges;
   std::vector<std::pair<std::string, std::string>> convOpEdges;
+  // The TU's phase-2 probe (check/TuProbe.h). Not part of a GlobalIndex:
+  // capture leaves it empty and applyTo ignores it; the parse that built
+  // a worker shard sets it and the reader hands it to the phase-2
+  // selection. The journal never stores it (recordPhase1).
+  TuProbe probe;
 
   static CheckIndexPayload capture(const GlobalIndex &shard);
   void applyTo(GlobalIndex &into) const;
@@ -189,6 +194,11 @@ public:
                      const std::optional<TuOutcome> &why = std::nullopt);
   // `outcome` is how the parse ended (a TU whose parse reported errors is
   // recorded too, so a resume reports it the same way).
+  // The phase-2 probe (check/TuProbe.h) is not journaled, whichever
+  // overload records the TU: a record is stamped by the TU's own file
+  // alone, and a probe replayed after a header or compile command changed
+  // would clear a TU whose fresh phase-2 parse is the one thing that
+  // notices. A TU whose phase 1 replays is therefore always analyzed.
   void recordPhase1(const std::string &tu, const FileStamp &stamp,
                     const GlobalIndex &shard,
                     const TuOutcome &outcome = kCleanParse);

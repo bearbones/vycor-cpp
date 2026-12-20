@@ -1021,6 +1021,8 @@ void IndexerConsumer::HandleTranslationUnit(clang::ASTContext &context) {
     collectNoexceptFacts(context, index_);
   if (collectIsaLeakFacts_)
     collectIsaLeakFacts(context, index_);
+  if (afterIndexing_)
+    afterIndexing_(context);
 }
 
 // --- IndexerAction ---
@@ -1038,11 +1040,11 @@ IndexerAction::IndexerAction(GlobalIndex &index, bool collectOdr,
 std::unique_ptr<clang::ASTConsumer>
 IndexerAction::CreateASTConsumer(clang::CompilerInstance &ci,
                                  llvm::StringRef /*file*/) {
-  return std::make_unique<IndexerConsumer>(index_, ci.getSourceManager(),
-                                           collectOdr_, collectSummaries_,
-                                           collectAbiLayouts_,
-                                           collectNoexceptFacts_,
-                                           collectIsaLeakFacts_);
+  auto consumer = std::make_unique<IndexerConsumer>(
+      index_, ci.getSourceManager(), collectOdr_, collectSummaries_,
+      collectAbiLayouts_, collectNoexceptFacts_, collectIsaLeakFacts_);
+  consumer->setAfterIndexing(afterIndexing_);
+  return consumer;
 }
 
 // --- IndexerActionFactory ---
@@ -1059,10 +1061,11 @@ IndexerActionFactory::IndexerActionFactory(GlobalIndex &index, bool collectOdr,
       collectIsaLeakFacts_(collectIsaLeakFacts) {}
 
 std::unique_ptr<clang::FrontendAction> IndexerActionFactory::create() {
-  return std::make_unique<IndexerAction>(index_, collectOdr_, collectSummaries_,
-                                         collectAbiLayouts_,
-                                         collectNoexceptFacts_,
-                                         collectIsaLeakFacts_);
+  auto action = std::make_unique<IndexerAction>(
+      index_, collectOdr_, collectSummaries_, collectAbiLayouts_,
+      collectNoexceptFacts_, collectIsaLeakFacts_);
+  action->setAfterIndexing(afterIndexing_);
+  return action;
 }
 
 } // namespace vycor

@@ -98,3 +98,7 @@ check journal does not validate header and compile-command dependencies, which
 can change guard scope or template instantiation without changing the main file.
 In-process and isolated-worker execution both analyze fresh ASTs. No graph
 snapshot or worker payload format change is required.
+
+The check reads every TU's AST in the second analysis phase, so a run with
+it enabled parses every TU twice. Without it, the second parse covers only
+the TUs that can have a visibility finding.

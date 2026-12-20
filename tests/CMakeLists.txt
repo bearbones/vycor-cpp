@@ -107,6 +107,7 @@ add_executable(vycor_tests
   test_check_noexcept_candidate.cpp
   test_check_exception_boundary.cpp
   test_check_specialization.cpp
+  test_check_probe.cpp
   test_check_default_args.cpp
   test_check_static_init.cpp
   test_static_init_facts.cpp

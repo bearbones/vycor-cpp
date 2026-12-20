@@ -18,6 +18,7 @@ add_library(vycor_lib
   check/NoexceptGraph.cpp
   check/NoexceptFacts.cpp
   check/Report.cpp
+  check/TuProbe.cpp
   morph/MatcherEngine.cpp
   morph/TemplateEngine.cpp
   morph/RulesParser.cpp

@@ -66,6 +66,13 @@ how header order changes overload selection or deduction, see the
 ## Parallel and resumable runs
 
 Both analysis phases distribute translation units over the worker pool.
+The first phase parses every translation unit. The second parses again only
+those that can have an ADL, CTAD, or specialization-visibility finding, so a
+project with few findings costs about one parse per translation unit; `-v`
+prints the count. `callback-under-lock` and organization per-TU checks read
+every translation unit in the second phase and bring back the second parse
+for all of them. A file that the compilation database compiles under
+several commands is always parsed in both phases.
 For a long run, supply a checkpoint to resume completed work after interruption.
 
 ```sh
@@ -73,8 +80,12 @@ vycor-cpp check --build-path build --source-list tus.txt \
   --threads 0 --checkpoint /tmp/check.vycj
 ```
 
-Source edits invalidate affected entries. A TU that repeatedly crashes can
-be marked poisoned and skipped on resume. The journal holds a lock at
+An edited source file invalidates its entries and every second-phase
+result. The journal does not track headers or compile commands: delete it
+after changing either. A translation unit whose first phase is restored
+from the journal is parsed in the second phase unless its second-phase
+result is restored too. A TU that repeatedly crashes can be marked poisoned
+and skipped on resume. The journal holds a lock at
 `<file>.lock`. A second run that encounters the lock proceeds without the
 journal. Individual checks document when they require fresh parses.
 
@@ -93,7 +104,7 @@ their scratch directory.
 | `--allow-parse-failures` | Report failed TUs on stderr and use the findings to determine the exit code. |
 | `--write-baseline <file>`, `--baseline <file>` | Record existing findings, then report new ones and count obsolete baseline entries. Fingerprints survive line-number changes. |
 | `--patch-file <file\|->`, `--git-base <rev>` with optional `--git-head <rev>` | Report findings on changed lines. Analyze the full TU set so the checks retain cross-file evidence. |
-| `-v` | Also list inline suppressions that matched no finding. |
+| `-v` | Also list inline suppressions that matched no finding, and print how many translation units the second phase parsed. |
 
 Exit **0** means clean or below threshold, **1** means findings at or above
 threshold, **2** means usage or configuration error, and **3** means a requested
