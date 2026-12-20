@@ -563,7 +563,7 @@ bool SnapshotIO::save(const std::string &path, const CallGraph &graph,
     // Flat: edge i's TU ids are edgeTus[edgeTuStart[i] .. edgeTuStart[i+1]),
     // ascending.
     const size_t edgeSlots = graph.edges_.size();
-    std::vector<uint32_t> edgeTuStart(edgeSlots + 1, 0);
+    std::vector<size_t> edgeTuStart(edgeSlots + 1, 0);
     for (const auto &[tuId, idxs] : graph.tuEdges_)
       for (size_t idx : idxs)
         if (graph.edges_[idx].refs != 0)
@@ -572,7 +572,7 @@ bool SnapshotIO::save(const std::string &path, const CallGraph &graph,
       edgeTuStart[i + 1] += edgeTuStart[i];
     std::vector<uint32_t> edgeTus(edgeTuStart[edgeSlots]);
     {
-      std::vector<uint32_t> fill(edgeTuStart.begin(), edgeTuStart.end() - 1);
+      std::vector<size_t> fill(edgeTuStart.begin(), edgeTuStart.end() - 1);
       for (const auto &[tuId, idxs] : graph.tuEdges_)
         for (size_t idx : idxs)
           if (graph.edges_[idx].refs != 0)
@@ -592,9 +592,9 @@ bool SnapshotIO::save(const std::string &path, const CallGraph &graph,
       if (se.refs == 0)
         continue;
       using llvm::support::endian::write32le;
-      const uint32_t tuBegin = edgeTuStart[i];
-      const uint32_t tuEnd = edgeTuStart[i + 1];
-      char *p = data.extend(27 + size_t(tuEnd - tuBegin) * 4);
+      const size_t tuBegin = edgeTuStart[i];
+      const size_t tuEnd = edgeTuStart[i + 1];
+      char *p = data.extend(27 + (tuEnd - tuBegin) * 4);
       write32le(p, se.caller);
       write32le(p + 4, se.callee);
       write32le(p + 8, se.callSite);
@@ -603,9 +603,9 @@ bool SnapshotIO::save(const std::string &path, const CallGraph &graph,
       p[14] = static_cast<char>(se.execContext);
       write32le(p + 15, se.indirectionDepth);
       write32le(p + 19, se.refs);
-      write32le(p + 23, tuEnd - tuBegin);
+      write32le(p + 23, static_cast<uint32_t>(tuEnd - tuBegin));
       p += 27;
-      for (uint32_t t = tuBegin; t < tuEnd; ++t, p += 4)
+      for (size_t t = tuBegin; t < tuEnd; ++t, p += 4)
         write32le(p, edgeTus[t]);
     }
 
