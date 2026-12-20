@@ -23,6 +23,7 @@
 #include "llvm/Support/xxhash.h"
 
 #include <algorithm>
+#include <cassert>
 
 namespace vycor {
 
@@ -261,6 +262,10 @@ bool ProbeEvaluator::callNeedsAnalysis(const TuProbe &probe,
 bool ProbeEvaluator::needsAnalysis(const TuProbe &probe) const {
   if (!probe.collected)
     return true;
+  assert(std::is_sorted(probe.instantiations.begin(),
+                        probe.instantiations.end()));
+  assert(std::is_sorted(probe.includedFiles.begin(),
+                        probe.includedFiles.end()));
   if (opts_.enableAdlDiag)
     for (const TuProbe::Call &call : probe.calls)
       if (callNeedsAnalysis(probe, call))

@@ -51,7 +51,7 @@ constexpr char kMagic[4] = {'V', 'Y', 'C', 'J'};
 // v17: the unsynchronized-shared-global Diagnostic kinds renumber Custom.
 // v18: the lock-order-inversion Diagnostic kinds renumber Custom.
 // v19: staticInits carry calledUsrs. v20: a phase-1 contribution ends with
-// the TU's phase-2 probe.
+// the probe field of the index payload (always "not collected" here).
 constexpr uint32_t kVersion = 20;
 constexpr size_t kHeaderSize = 4 + 4 + 8;
 
@@ -269,6 +269,10 @@ uint64_t checkOptionsFingerprint(const AnalysisOptions &opts) {
   canon += opts.enableCallbackUnderLockDiag ? '1' : '0';
   canon += "|abs=";
   canon += opts.absolutePaths ? '1' : '0';
+  // A run that parses every TU twice must not replay the empty phase-2
+  // records an eliding run wrote for the TUs it cleared.
+  canon += "|elide=";
+  canon += opts.elideSecondParse ? '1' : '0';
   canon += "|root=";
   canon += opts.projectRoot;
   // Organization checks change phase-2 record content; the enabled set
@@ -473,7 +477,10 @@ bool decodeProbe(Reader &r, TuProbe &probe) {
   return r.ok;
 }
 
-void encodeIndexPayload(std::string &out, const CheckIndexPayload &p) {
+// `withProbe` false writes the payload as one whose probe was never
+// collected (the journal's form: see CheckCheckpoint::recordPhase1).
+void encodeIndexPayload(std::string &out, const CheckIndexPayload &p,
+                        bool withProbe = true) {
   putU32(out, static_cast<uint32_t>(p.overloads.size()));
   for (const auto &e : p.overloads) {
     putStr(out, e.qualifiedName);
@@ -666,7 +673,7 @@ void encodeIndexPayload(std::string &out, const CheckIndexPayload &p) {
     putU32(out, st.profile);
     putU32(out, st.tu);
   }
-  encodeProbe(out, p.probe);
+  encodeProbe(out, withProbe ? p.probe : TuProbe());
 }
 
 bool decodeIndexPayload(Reader &r, CheckIndexPayload &p) {
@@ -1156,7 +1163,7 @@ const TuOutcome CheckCheckpoint::kCleanParse{TuStatus::Indexed, ""};
 
 bool CheckCheckpoint::replayPhase1(const std::string &tu,
                                     const FileStamp &stamp, GlobalIndex &into,
-                                    TuOutcome *outcome, TuProbe *probe) const {
+                                    TuOutcome *outcome) const {
   const Phase1Record *rec = nullptr;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1174,8 +1181,6 @@ bool CheckCheckpoint::replayPhase1(const std::string &tu,
   rec->payload.applyTo(into);
   if (outcome)
     *outcome = rec->outcome;
-  if (probe)
-    *probe = rec->payload.probe;
   return true;
 }
 
@@ -1246,12 +1251,8 @@ void CheckCheckpoint::recordAttempt(uint8_t phase, const std::string &tu,
 void CheckCheckpoint::recordPhase1(const std::string &tu,
                                     const FileStamp &stamp,
                                     const GlobalIndex &shard,
-                                    const TuOutcome &outcome,
-                                    const TuProbe *probe) {
-  CheckIndexPayload payload = CheckIndexPayload::capture(shard);
-  if (probe)
-    payload.probe = *probe;
-  recordPhase1(tu, stamp, payload, outcome);
+                                    const TuOutcome &outcome) {
+  recordPhase1(tu, stamp, CheckIndexPayload::capture(shard), outcome);
 }
 
 void CheckCheckpoint::recordPhase1(const std::string &tu,
@@ -1262,7 +1263,8 @@ void CheckCheckpoint::recordPhase1(const std::string &tu,
   putStr(payload, tu);
   putStamp(payload, stamp);
   putOutcome(payload, outcome);
-  encodeIndexPayload(payload, contribution);
+  // Without the probe: a replayed TU is always analyzed (Checkpoint.h).
+  encodeIndexPayload(payload, contribution, /*withProbe=*/false);
   appendRecord(kKindPhase1, payload);
 
   // Mirror the load-time semantics for this process's own appends, so a

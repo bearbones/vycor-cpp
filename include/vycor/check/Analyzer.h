@@ -25,6 +25,7 @@
 #include "clang/Tooling/Tooling.h"
 
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/StringSet.h"
 
 #include <cstdint>
 #include <functional>
@@ -240,6 +241,9 @@ private:
   // Probe mode: the sink, what it already holds, and the class templates
   // whose instantiations were listed.
   TuProbe *probe_ = nullptr;
+  // Calls already recorded: by (callee, argument types) identity, the
+  // bytes of the pointers, and by the recorded strings.
+  llvm::StringSet<> probedCalls_;
   std::set<std::string> probeKeys_;
   llvm::SmallPtrSet<const clang::ClassTemplateDecl *, 32> probedTemplates_;
 
@@ -269,10 +273,10 @@ void collectTuProbe(clang::ASTContext &context, const AnalysisOptions &opts,
 probeCollector(const AnalysisOptions &opts, TuProbe &probe);
 
 // Whether phase 2 parses every TU whatever its probe says: something reads
-// the AST itself (callback-under-lock, a registered per-TU organization
-// check), or elision is off. Such a run collects no probes; an uncollected
-// probe always means a second parse, so a journal or shard written by it
-// stays valid for a run that elides.
+// the AST itself (callback-under-lock, a registered and enabled per-TU
+// organization check), or elision is off. Such a run collects no probes;
+// an uncollected probe always means a second parse, so a worker that
+// collected none is still read correctly by a parent that elides.
 [[nodiscard]] bool everyTuNeedsSecondParse(const AnalysisOptions &opts);
 
 // ASTConsumer that drives the AnalyzerVisitor, then any organization
@@ -395,7 +399,8 @@ void analyzeStaticInitHazards(const GlobalIndex &index,
 
 // How each requested TU's parses ended, in sourceFiles order. Filled by
 // runAnalysis when the caller passes one: the worse of the TU's phase-1
-// and phase-2 outcomes (TuStatus::Indexed = both parses were clean,
+// and phase-2 outcomes, or the phase-1 outcome alone for a TU phase 2 did
+// not parse (TuStatus::Indexed = its parses were clean,
 // Partial = a parse reported errors, Skipped = no compile command,
 // Crashed = its in-process parse died kMaxAttempts times on record in the
 // checkpoint, Poisoned/TimedOut = its isolated worker crashed / hung).

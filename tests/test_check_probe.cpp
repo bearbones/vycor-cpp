@@ -481,7 +481,7 @@ TEST_CASE("A check that reads every AST keeps the second parse of every TU",
   }
 }
 
-TEST_CASE("The journal carries the probe: a resumed run elides the same TUs",
+TEST_CASE("A resumed run replays the cleared TUs' results but never a probe",
           "[CheckProbe][checkpoint]") {
   ProbeFixture fx;
   auto compDb = fx.db();
@@ -499,7 +499,7 @@ TEST_CASE("The journal carries the probe: a resumed run elides the same TUs",
   CHECK(keysOf(first.diags) == keysOf(expected.diags));
   CHECK(first.report.secondParses == withFindings);
 
-  // Everything replays, the elided TUs' empty results included. The one
+  // Everything replays, the cleared TUs' empty results included. The one
   // exception is the TU that did not parse cleanly: its records never
   // replay, and it has a finding, so it is parsed twice again.
   const Run second = runWith(compDb, files, journaled, /*elide=*/true);
@@ -507,13 +507,55 @@ TEST_CASE("The journal carries the probe: a resumed run elides the same TUs",
   CHECK(second.report.tus == expected.report.tus);
   CHECK(second.report.secondParses == 1);
 
-  // One TU changes: every phase-2 record is void, but the other TUs'
-  // phase-1 records replay with their probes, which clear the same TUs.
+  // One TU changes: every phase-2 record is void. A TU whose phase 1
+  // replays has no probe and is analyzed. The TUs indexed again have a
+  // fresh one: the edited TU and good_all.cpp (a parse error, so its
+  // record never replays) are cleared, broken.cpp has a finding.
   fx.write("unrelated_0.cpp", "int unrelated0() { return 100; }\n");
   const Run afterEdit = runWith(compDb, files, journaled, /*elide=*/true);
   const Run afterEditExpected = runWith(compDb, files, plain, /*elide=*/false);
   CHECK(keysOf(afterEdit.diags) == keysOf(afterEditExpected.diags));
-  CHECK(afterEdit.report.secondParses == withFindings);
+  CHECK(afterEdit.report.secondParses == files.size() - 2);
+}
+
+TEST_CASE("A header edited under a journal is seen by the resumed run",
+          "[CheckProbe][checkpoint]") {
+  // The journal stamps a TU's own file only. via_mid.cpp is unchanged, but
+  // the header it includes stops including the better overload's header:
+  // the finding exists only in a fresh parse of via_mid.cpp, which a
+  // journaled probe of its first parse would have skipped. A resumed run
+  // that elides reports what a resumed run that parses every TU reports
+  // (both replay the same phase-1 records).
+  ProbeFixture fx;
+  fx.write("mid.hpp", "#pragma once\n#include \"ext_adl.hpp\"\n");
+  fx.tu("via_mid.cpp", R"cpp(
+#include "mid.hpp"
+void viaMid() {
+  Lib::V v;
+  scale(v, 1.5);
+}
+)cpp");
+  auto compDb = fx.db();
+  const auto files = fx.files();
+  const std::string viaMid = fx.absDir + "/via_mid.cpp";
+  CheckpointFile everyJournal(fx.absDir + "/../check_probe_stale_every.vycj");
+  CheckpointFile elidedJournal(fx.absDir + "/../check_probe_stale_elided.vycj");
+  AnalysisOptions every, elided;
+  every.checkpointPath = everyJournal.path;
+  elided.checkpointPath = elidedJournal.path;
+
+  const Run firstEvery = runWith(compDb, files, every, /*elide=*/false);
+  const Run firstElided = runWith(compDb, files, elided, /*elide=*/true);
+  REQUIRE(filesWithPhase2Findings(firstEvery.diags).count(viaMid) == 0);
+  CHECK(keysOf(firstElided.diags) == keysOf(firstEvery.diags));
+
+  fx.write("mid.hpp", "#pragma once\n#include \"core.hpp\"\n");
+  fx.write("unrelated_0.cpp", "int unrelated0() { return 100; }\n");
+  const Run resumedEvery = runWith(compDb, files, every, /*elide=*/false);
+  const Run resumedElided = runWith(compDb, files, elided, /*elide=*/true);
+  REQUIRE(filesWithPhase2Findings(resumedEvery.diags).count(viaMid) == 1);
+  CHECK(keysOf(resumedElided.diags) == keysOf(resumedEvery.diags));
+  CHECK(resumedElided.report.tus == resumedEvery.report.tus);
 }
 
 TEST_CASE("Worker shards carry the probe; a shard without one is analyzed",

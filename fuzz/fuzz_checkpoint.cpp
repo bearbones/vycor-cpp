@@ -132,15 +132,11 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     return 0;
   GlobalIndex index;
   std::vector<Diagnostic> diags;
-  std::vector<TuProbe> probes;
-  probes.reserve(named.size());
   for (const auto &n : named) {
     (void)ckpt->attempts(CheckCheckpoint::kPhaseIndex, n.stamp.path, n.stamp);
     (void)ckpt->attempts(CheckCheckpoint::kPhaseAnalyze, n.stamp.path,
                          n.stamp);
-    probes.emplace_back();
-    (void)ckpt->replayPhase1(n.stamp.path, n.stamp, index, nullptr,
-                             &probes.back());
+    (void)ckpt->replayPhase1(n.stamp.path, n.stamp, index);
     (void)ckpt->replayPhase2(n.stamp.path, n.stamp, n.indexSetHash, diags);
   }
   // Phase 1.5: the index-only checks over what was replayed.
@@ -157,18 +153,6 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   analyzeNoexceptCandidates(index, candidates, diags);
   candidates.coverageComplete = false;
   analyzeNoexceptCandidates(index, candidates, diags);
-  // The phase-2 selection of a resumed run: each replayed probe judged
-  // against the replayed index.
-  size_t needed = 0;
-  for (int variant = 0; variant < 4; ++variant) {
-    AnalysisOptions opts;
-    opts.warnSameScore = (variant & 1) != 0;
-    opts.modelConvertibility = (variant & 2) != 0;
-    const ProbeEvaluator evaluator(index, opts);
-    for (const auto &probe : probes)
-      needed += evaluator.needsAnalysis(probe) ? 1 : 0;
-  }
-  (void)needed;
   // A replayed diagnostic is read like one produced by this run.
   size_t kinds = 0;
   for (const auto &d : diags)

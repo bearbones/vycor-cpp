@@ -69,8 +69,10 @@ struct TuProbe {
     std::string deducedType;
   };
 
-  // False until a parse filled the probe (no compile command, a parse that
-  // never reached the end of the TU): such a TU is always analyzed.
+  // False until one parse filled the probe: such a TU is always analyzed.
+  // It stays false for a file with no compile command or with several, a
+  // parse that never reached the end of the TU, and a TU whose phase 1 was
+  // replayed from the --checkpoint journal.
   bool collected = false;
   std::vector<Call> calls;              // distinct
   std::vector<Ctad> ctads;              // distinct
@@ -114,6 +116,10 @@ AdlCallShape prepareAdlCall(const GlobalIndex &index,
                             const AnalysisOptions &opts,
                             const std::vector<std::string> &resolvedParamTypes,
                             const std::vector<std::string> &argTypes);
+// The shape points at `resolvedParamTypes`: not a temporary.
+AdlCallShape prepareAdlCall(const GlobalIndex &, const AnalysisOptions &,
+                            std::vector<std::string> &&,
+                            const std::vector<std::string> &) = delete;
 AdlCandidateVerdict classifyAdlCandidate(const GlobalIndex &index,
                                          const AnalysisOptions &opts,
                                          const AdlCallShape &call,
@@ -127,7 +133,8 @@ public:
   ProbeEvaluator(const GlobalIndex &index, const AnalysisOptions &opts);
 
   // Whether AnalyzerVisitor could emit a diagnostic for the TU the probe
-  // was collected from. Never false for a TU it would report on.
+  // was collected from. Never false for a TU it would report on. The
+  // probe's id lists are ascending (TuProbe::normalize).
   [[nodiscard]] bool needsAnalysis(const TuProbe &probe) const;
 
 private:

@@ -62,7 +62,7 @@ The codebase is split into four feature areas:
 The main entry point is `vycor::runAnalysis(compDb, files)` defined in
 `Analyzer.h`. It orchestrates both phases and returns a `vector<Diagnostic>`;
 an optional `AnalysisReport *` receives every TU's parse outcome
-(`TuOutcome`, the worse of its two phases: `Indexed`, `Partial` for a
+(`TuOutcome`, the worse of the phases that parsed it: `Indexed`, `Partial` for a
 parse that reported errors, `Skipped`, `Crashed` for a TU the checkpoint
 poisoned, `Poisoned`/`TimedOut` for an isolated worker that died or
 hung). Checkpoint records and worker shards carry the outcome
@@ -103,8 +103,11 @@ probe says the analyzer could report something (see "Two-Phase Analysis"
 below); `-v` prints how many. With
 `AnalysisOptions::checkpointPath` set (CLI: `--checkpoint`), per-TU
 progress is journaled and replayed on resume: phase-1 records carry the
-TU's full index contribution and its probe (no re-parse on resume), phase-2
-records (empty for a TU the probe cleared) are
+TU's full index contribution (no re-parse on resume) but not its probe
+— a TU whose phase 1 replays is always analyzed, since the journal
+validates the TU's own file only and the phase-2 parse is what sees a
+changed header or compile command; phase-2 records (an empty one for a TU
+the probe cleared) are
 keyed on a hash of the whole contributing file set (any phase-1 change
 invalidates them all — one TU's diagnostics depend on every other TU's
 declarations), stamps are mtime+size (`FileStamp`), an options-fingerprint
@@ -124,7 +127,7 @@ Token-identical copies at different sites are deliberately not flagged
 are suppressed. This is the ODR class ordinary builds cannot see: linkers
 error on duplicate strong symbols but silently keep one arbitrary copy of
 mismatched weak/COMDAT definitions. OdrEntries ride checkpoint payloads
-and worker shards (since journal/shard format v2; v20 is current — v20 appends the phase-2 probe to the phase-1 payload).
+and worker shards (since journal/shard format v2; v20 is current — v20 appends the phase-2 probe to the index payload, which worker shards fill and the journal leaves uncollected).
 
 `--isolate-workers [--workers N]` runs the per-TU parses in subprocess
 workers (megascope's model): the parent spawns `check --index-worker` /
@@ -1000,15 +1003,18 @@ questions with the analyzer's own classification, and a TU that could not
 produce a diagnostic is not parsed again. Diagnostics always come from the
 real analyzer over a real parse, so the probe decides only *whether* to
 parse and may err only towards parsing (a key collision costs a parse that
-reports nothing). On 155 llvm-project TUs and on this repository's own 81
-TUs, where nothing is fragile, the run costs half the instructions of
-parsing everything twice.
+reports nothing). A project with few findings costs about one parse per
+TU instead of two.
 
 Every TU is still parsed twice when something reads the AST itself in
-phase 2 — `callback-under-lock`, any registered per-TU organization
-`Check` — or with the hidden `--reparse-all` flag
+phase 2 — `callback-under-lock`, any registered and enabled per-TU
+organization `Check` — or with the hidden `--reparse-all` flag
 (`AnalysisOptions::elideSecondParse = false`), which exists to compare the
-two (`everyTuNeedsSecondParse`; such runs collect no probes).
+two (`everyTuNeedsSecondParse`; such runs collect no probes). A single TU
+is always analyzed when it has no collected probe: a file the compilation
+database compiles under several commands (`probeCollector`: one probe
+cannot stand for parses that include different files), and a TU whose
+phase 1 was replayed from the `--checkpoint` journal.
 `tests/test_check_probe.cpp` holds the equivalence tests.
 
 ### RecursiveASTVisitor

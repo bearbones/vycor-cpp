@@ -111,6 +111,23 @@ bool AnalyzerVisitor::VisitCallExpr(clang::CallExpr *expr) {
       return true;
   }
 
+  if (probe_) {
+    // Everything recorded below is a function of the callee declaration
+    // and the argument types: a repeat of both is the same record, known
+    // before any string is built.
+    llvm::SmallVector<const void *, 8> shape;
+    shape.push_back(callee);
+    for (unsigned i = 0; i < expr->getNumArgs(); ++i)
+      shape.push_back(
+          expr->getArg(i)->IgnoreImpCasts()->getType().getAsOpaquePtr());
+    if (!probedCalls_
+             .insert(llvm::StringRef(
+                 reinterpret_cast<const char *>(shape.data()),
+                 shape.size() * sizeof(const void *)))
+             .second)
+      return true;
+  }
+
   std::string qualifiedName = callee->getQualifiedNameAsString();
 
   // The resolved callee's parameter types, and the call's argument types.
@@ -134,7 +151,8 @@ bool AnalyzerVisitor::VisitCallExpr(clang::CallExpr *expr) {
 
   if (probe_) {
     // What the index would be asked about this call, recorded once per
-    // distinct (name, resolved parameters, arguments).
+    // distinct (name, resolved parameters, arguments): two declarations
+    // of one function give the same strings.
     TuProbe::Call call{std::move(qualifiedName), resolvedParamTypesOf(),
                        argTypesOf()};
     std::string key = call.qualifiedName;
@@ -1445,9 +1463,12 @@ runAnalysis(const clang::tooling::CompilationDatabase &compDb,
       sourceFiles.size(), TuOutcome{TuStatus::Skipped, "no outcome reported"});
   std::vector<bool> noted(sourceFiles.size(), false);
   std::mutex outcomeMutex;
-  // Each TU's phase-2 probe (check/TuProbe.h), filled by whatever produced
-  // its phase-1 contribution: the parse, a worker's shard, or the journal.
-  // A TU's slot is written by its own task only.
+  // Each TU's phase-2 probe (check/TuProbe.h), filled by this run's
+  // phase-1 parse of it, in process or through a worker's shard. A TU
+  // whose phase 1 replays from the journal keeps an uncollected probe and
+  // is analyzed: the journal validates the TU's own file only, and the
+  // phase-2 parse is what sees a changed header or compile command. A
+  // TU's slot is written by its own task only.
   std::vector<TuProbe> probes(sourceFiles.size());
   const bool everyTuNeedsItsAst = everyTuNeedsSecondParse(opts);
   auto indexerFor = [&](GlobalIndex &target, TuProbe &probe) {
@@ -1570,8 +1591,7 @@ runAnalysis(const clang::tooling::CompilationDatabase &compDb,
   for (const auto &file : sourceFiles) {
     const FileStamp *st = ckpt ? stampFor[file] : nullptr;
     TuOutcome replayedOutcome;
-    if (ckpt && ckpt->replayPhase1(file, *st, index, &replayedOutcome,
-                                   &probes[slotFor[file]])) {
+    if (ckpt && ckpt->replayPhase1(file, *st, index, &replayedOutcome)) {
       noteOutcome(file, replayedOutcome);
       ++replayed1;
       continue;
@@ -1652,7 +1672,7 @@ runAnalysis(const clang::tooling::CompilationDatabase &compDb,
         auto factory = indexerFor(shard, probe);
         TuOutcome outcome = outcomeForToolStatus(tool.run(factory.get()));
         noteOutcome(file, outcome);
-        ckpt->recordPhase1(file, *st, shard, outcome, &probe);
+        ckpt->recordPhase1(file, *st, shard, outcome);
         index.absorb(shard);
       } else {
         auto tool = vycor::makeClangTool(compDb, {file});
