@@ -1423,3 +1423,169 @@ TEST_CASE("a second node record for one usr is refused", "[snapshot]") {
   }
   std::remove(path.c_str());
 }
+
+TEST_CASE("an absorb-only load merges exactly as a mutable load does",
+          "[snapshot]") {
+  auto shardPath = tempSnapshotPath("absorb-only-shard");
+  {
+    CallGraph g = makeGraph();
+    ControlFlowIndex cf = makeCfIndex();
+    ChannelIndex ch = makeChannelIndex();
+    REQUIRE(SnapshotIO::save(shardPath, g, cf, makeMeta(), ch));
+  }
+  // An accumulator that already holds another TU's facts, so the shard's
+  // strings, nodes and edges meet existing ones.
+  const auto accumulate = [&](LoadMode mode) {
+    auto path = tempSnapshotPath("absorb-only-result");
+    CallGraph g;
+    g.addNode({"helper", "/src/a.cpp", 3, false, false, ""}, "/src/z.cpp");
+    g.addNode({"other", "/src/z.cpp", 1, false, false, ""}, "/src/z.cpp");
+    g.addEdge({"other", "helper", EdgeKind::DirectCall, Confidence::Proven,
+               "/src/z.cpp:2:3", 0, ExecutionContext::Synchronous},
+              "/src/z.cpp");
+    ControlFlowIndex cf;
+    ChannelIndex ch;
+    ReferenceIndex refs;
+    auto shard = SnapshotIO::load(shardPath, nullptr, mode);
+    REQUIRE(shard.has_value());
+    g.absorb(shard->graph);
+    cf.absorb(shard->cfIndex);
+    ch.absorb(shard->channels);
+    refs.absorb(shard->references);
+    REQUIRE(SnapshotIO::save(path, g, cf, makeMeta(), ch, refs));
+    std::ifstream in(path, std::ios::binary);
+    std::string bytes((std::istreambuf_iterator<char>(in)),
+                      std::istreambuf_iterator<char>());
+    std::remove(path.c_str());
+    return bytes;
+  };
+  const std::string viaMutable = accumulate(LoadMode::Mutable);
+  const std::string viaAbsorbOnly = accumulate(LoadMode::AbsorbOnly);
+  CHECK(viaAbsorbOnly == viaMutable);
+
+  // What the mode leaves out: the shard's own graph ignores mutation.
+  auto shard = SnapshotIO::load(shardPath, nullptr, LoadMode::AbsorbOnly);
+  REQUIRE(shard.has_value());
+  CHECK(shard->graph.nodeCount() == makeGraph().nodeCount());
+  CHECK(shard->graph.edgeCount() == makeGraph().edgeCount());
+  CHECK(shard->cfIndex.size() == makeCfIndex().size());
+  CHECK(shard->graph.removeTU("/src/a.cpp") == 0);
+  CHECK(shard->graph.edgeCount() == makeGraph().edgeCount());
+  std::remove(shardPath.c_str());
+}
+
+TEST_CASE("a string table installed without an index still interns "
+          "correctly",
+          "[snapshot][interner]") {
+  StringInterner interner;
+  REQUIRE(interner.installStringsUnindexed({"zero", "one", "two", "one"}));
+  CHECK(interner.size() == 4);
+  CHECK(interner.resolve(2) == "two");
+  // A lookup scans; the first of two equal strings is the id, as with an
+  // indexed install.
+  CHECK(interner.find("one") == std::optional<StringInterner::Id>(1));
+  CHECK_FALSE(interner.find("three").has_value());
+  // The first intern builds the index: known strings keep their ids and a
+  // new one gets the next.
+  CHECK(interner.intern("two") == 2);
+  CHECK(interner.intern("one") == 1);
+  CHECK(interner.intern("three") == 4);
+  CHECK(interner.find("three") == std::optional<StringInterner::Id>(4));
+  CHECK(interner.find("zero") == std::optional<StringInterner::Id>(0));
+  // Only an empty interner takes a table.
+  CHECK_FALSE(interner.installStringsUnindexed({"late"}));
+}
+
+TEST_CASE("an absorb-only load refuses what a mutable load refuses, and "
+          "what it merges can be removed again",
+          "[snapshot]") {
+  auto shardPath = tempSnapshotPath("absorb-only-damage");
+  REQUIRE(SnapshotIO::save(shardPath, makeGraph(), makeCfIndex(), makeMeta(),
+                           makeChannelIndex()));
+  std::string bytes;
+  {
+    std::ifstream in(shardPath, std::ios::binary);
+    bytes.assign((std::istreambuf_iterator<char>(in)),
+                 std::istreambuf_iterator<char>());
+  }
+
+  SECTION("into an empty accumulator, then removed TU by TU") {
+    auto shard = SnapshotIO::load(shardPath, nullptr, LoadMode::AbsorbOnly);
+    REQUIRE(shard.has_value());
+    CallGraph g;
+    ControlFlowIndex cf;
+    ChannelIndex ch;
+    g.absorb(shard->graph);
+    cf.absorb(shard->cfIndex);
+    ch.absorb(shard->channels);
+    CHECK(g.nodeCount() == makeGraph().nodeCount());
+    CHECK(g.edgeCount() == makeGraph().edgeCount());
+    CHECK(cf.size() == makeCfIndex().size());
+    // The provenance came with the records: removal behaves as on the
+    // graph the shard was saved from.
+    CHECK(g.removeTU("/src/a.cpp") == 3);
+    CHECK(g.findNode("main") == nullptr);
+    CHECK(g.findNode("inlineFn") != nullptr);
+    CHECK(cf.removeTU("/src/a.cpp") == 1);
+    g.removeTU("/src/b.cpp");
+    CHECK(g.edgeCount() == 0);
+    CHECK(g.findNode("inlineFn") == nullptr);
+  }
+
+  SECTION("a damaged graph section is refused in both modes") {
+    // An edge's caller id past the string table, sealed with fresh
+    // checksums so the decoder is what refuses it. The edge records
+    // follow the node records; "/src/a.cpp:11:3" is a call site string,
+    // so the table is found by position: flip the last four bytes of the
+    // graph section's first edge record's caller id instead.
+    const size_t graphEntry = testing::snapshotTableEntryAt(1);
+    const size_t graphAt = testing::snapshotU64At(bytes, graphEntry + 1);
+    const size_t graphLen = testing::snapshotU64At(bytes, graphEntry + 9);
+    // The relation pairs end the section: the last u32 is an id.
+    std::string damaged = bytes;
+    for (int i = 1; i <= 4; ++i)
+      damaged[graphAt + graphLen - i] = '\x7f';
+    testing::resealSnapshot(damaged);
+    std::ofstream(shardPath, std::ios::binary | std::ios::trunc) << damaged;
+    for (LoadMode mode : {LoadMode::Mutable, LoadMode::AbsorbOnly}) {
+      SnapshotLoadStats stats;
+      CHECK_FALSE(SnapshotIO::load(shardPath, &stats, mode));
+      CHECK(stats.error.find("graph") != std::string::npos);
+    }
+  }
+  std::remove(shardPath.c_str());
+}
+
+TEST_CASE("merge verifies a shard it has nothing to take from",
+          "[snapshot][merge]") {
+  // A shard whose TUs were all merged already is not decoded; damage to
+  // it on disk still fails the merge.
+  auto first = tempSnapshotPath("merge-verify-a");
+  auto again = tempSnapshotPath("merge-verify-b");
+  REQUIRE(SnapshotIO::save(first, makeGraph(), makeCfIndex(), makeMeta()));
+  REQUIRE(SnapshotIO::save(again, makeGraph(), makeCfIndex(), makeMeta()));
+
+  std::string error;
+  auto merged = SnapshotIO::merge({first, again}, {}, &error);
+  REQUIRE(merged.has_value());
+  CHECK(merged->graph.edgeCount() == makeGraph().edgeCount());
+
+  // One byte of the second file's control-flow section, checksums left
+  // as they were.
+  std::string bytes;
+  {
+    std::ifstream in(again, std::ios::binary);
+    bytes.assign((std::istreambuf_iterator<char>(in)),
+                 std::istreambuf_iterator<char>());
+  }
+  const size_t cfEntry = testing::snapshotTableEntryAt(2);
+  const size_t cfAt = testing::snapshotU64At(bytes, cfEntry + 1);
+  bytes[cfAt + 8] ^= 0x5a;
+  std::ofstream(again, std::ios::binary | std::ios::trunc) << bytes;
+
+  CHECK_FALSE(SnapshotIO::merge({first, again}, {}, &error).has_value());
+  CHECK(error.find(again) != std::string::npos);
+  CHECK(error.find("control_flow") != std::string::npos);
+  std::remove(first.c_str());
+  std::remove(again.c_str());
+}

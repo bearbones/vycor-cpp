@@ -48,9 +48,11 @@ it in the mapped file:
 `diff` — validates the array lengths against the section and hands the
 region to `ControlFlowIndex::attachMapped`; the `llvm::MemoryBuffer`
 that maps the file is shared into the index and outlives the load. A
-`Mutable` load — `index` and the worker shards — decodes the
-records into the resident form exactly as before and skips the orders,
-so bake and refresh are unchanged in behaviour.
+`Mutable` load — `index`, and the first shard of a merge or an isolated
+bake — decodes the records into the resident form exactly as before and
+skips the orders, so bake and refresh are unchanged in behaviour. An
+`AbsorbOnly` load — every later shard — decodes the same records and
+builds no lookup map over them (`callgraph/Snapshot.h`, `LoadMode`).
 
 Every `ControlFlowIndex` query is written once over positions:
 contexts_ indices in the resident form, record positions in the mapped

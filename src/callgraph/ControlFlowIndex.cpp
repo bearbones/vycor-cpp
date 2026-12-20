@@ -152,6 +152,8 @@ ControlFlowIndex::ControlFlowIndex(ControlFlowIndex &&other) noexcept {
   noProvenance_ = std::move(other.noProvenance_);
   liveCount_ = other.liveCount_;
   other.liveCount_ = 0;
+  absorbOnly_ = other.absorbOnly_;
+  other.absorbOnly_ = false;
   try {
     other.scopeSets_.emplace_back();
     other.guardSets_.emplace_back();
@@ -183,6 +185,8 @@ ControlFlowIndex::operator=(ControlFlowIndex &&other) noexcept {
   noProvenance_ = std::move(other.noProvenance_);
   liveCount_ = other.liveCount_;
   other.liveCount_ = 0;
+  absorbOnly_ = other.absorbOnly_;
+  other.absorbOnly_ = false;
   try {
     other.scopeSets_.emplace_back();
     other.guardSets_.emplace_back();
@@ -285,7 +289,8 @@ void ControlFlowIndex::insertStored(SId caller, SId callee, SId callerDisplay,
 
 void ControlFlowIndex::addCallSiteContext(CallSiteContext ctx) {
   assert(!mapped_ && "mapped control-flow index is read-only");
-  if (mapped_)
+  assert(!absorbOnly_ && "absorb-only control-flow index is read-only");
+  if (mapped_ || absorbOnly_)
     return;
   // Intern strings and build set dedup keys BEFORE taking mutex_: the
   // interner has its own reader/writer lock, so only the set-table lookups
@@ -548,6 +553,7 @@ ControlFlowIndex::StoredContext ControlFlowIndex::storedAt(size_t pos) const {
 
 std::vector<size_t>
 ControlFlowIndex::sitePositions(const std::string &callSite) const {
+  assert(!absorbOnly_ && "absorb-only control-flow index has no lookups");
   std::vector<size_t> out;
   auto id = findId(callSite);
   if (!id)
@@ -567,6 +573,7 @@ ControlFlowIndex::sitePositions(const std::string &callSite) const {
 
 std::vector<size_t>
 ControlFlowIndex::namePositions(Side side, const std::string &name) const {
+  assert(!absorbOnly_ && "absorb-only control-flow index has no lookups");
   std::vector<size_t> out;
   auto id = findId(name);
   if (!id)
@@ -839,7 +846,8 @@ std::vector<CallSiteContext> ControlFlowIndex::allContexts() const {
 void ControlFlowIndex::absorb(const ControlFlowIndex &shard) {
   assert(!mapped_ && !shard.mapped_ &&
          "mapped control-flow index is read-only");
-  if (&shard == this || mapped_ || shard.mapped_)
+  assert(!absorbOnly_ && "absorb-only control-flow index is read-only");
+  if (&shard == this || mapped_ || shard.mapped_ || absorbOnly_)
     return;
   std::lock_guard<std::mutex> lockThis(mutex_);
   std::lock_guard<std::mutex> lockShard(shard.mutex_);
@@ -892,7 +900,8 @@ size_t ControlFlowIndex::removeTU(const std::string &tuPath) {
 
 size_t ControlFlowIndex::removeTUs(const std::vector<std::string> &tuPaths) {
   assert(!mapped_ && "mapped control-flow index is read-only");
-  if (mapped_)
+  assert(!absorbOnly_ && "absorb-only control-flow index is read-only");
+  if (mapped_ || absorbOnly_)
     return 0;
   std::lock_guard<std::mutex> lock(mutex_);
   size_t removed = 0;
@@ -993,7 +1002,8 @@ size_t ControlFlowIndex::removeTUs(const std::vector<std::string> &tuPaths) {
 
 void ControlFlowIndex::compact() {
   assert(!mapped_ && "mapped control-flow index is read-only");
-  if (mapped_)
+  assert(!absorbOnly_ && "absorb-only control-flow index is read-only");
+  if (mapped_ || absorbOnly_)
     return;
   std::lock_guard<std::mutex> lock(mutex_);
   std::deque<StoredContext> newCtx;

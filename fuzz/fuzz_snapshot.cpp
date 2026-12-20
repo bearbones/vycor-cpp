@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// fuzz_snapshot — the megascope index loader (SnapshotIO::load), both modes.
+// fuzz_snapshot — the megascope index loader (SnapshotIO::load), every mode.
 //
 // Input: one flags byte, then the index file image. Flags bit 0 reseals
 // the image (recomputes the v13 section and header checksums) before it
@@ -23,6 +23,9 @@
 //   - loaded Mutable and put through what `megascope index` and the
 //     isolated bake's shard merge do with a loaded index: absorbed into
 //     fresh indexes, its TUs removed, saved, and reloaded;
+//   - loaded AbsorbOnly (every shard of a merge after the first) and
+//     absorbed into an accumulator, which is saved, reloaded, and has the
+//     shard's TUs removed;
 //   - loaded ReadOnly (the query verbs' load, with the mapped
 //     control-flow section) and every registered tool run against it,
 //     plus the `dump` walk over every context and channel site.
@@ -47,7 +50,8 @@ void exerciseMutable(const std::string &path) {
   auto snap = SnapshotIO::load(path, nullptr, LoadMode::Mutable);
   if (!snap)
     return;
-  // The shard merge of an isolated bake (WorkerPool.cpp).
+  // The first shard of an isolated bake's merge (WorkerPool.cpp), which
+  // is loaded Mutable.
   CallGraph graph;
   ControlFlowIndex cf;
   ChannelIndex channels;
@@ -70,6 +74,37 @@ void exerciseMutable(const std::string &path) {
   if (SnapshotIO::save(saved, graph, cf, snap->meta, channels, references,
                        nullptr, /*durable=*/false))
     (void)SnapshotIO::load(saved, nullptr, LoadMode::ReadOnly);
+}
+
+void exerciseAbsorbOnly(const std::string &path) {
+  // Every shard after the first of a merge or an isolated bake
+  // (Snapshot.cpp merge, WorkerPool.cpp): decoded for absorb alone.
+  auto snap = SnapshotIO::load(path, nullptr, LoadMode::AbsorbOnly);
+  if (!snap)
+    return;
+  CallGraph graph;
+  ControlFlowIndex cf;
+  ChannelIndex channels;
+  ReferenceIndex references;
+  // Into an accumulator that already holds something.
+  graph.addNode({"seed", "/fuzz/seed.cpp", 1, false, false, ""},
+                "/fuzz/seed.cpp");
+  graph.absorb(snap->graph);
+  cf.absorb(snap->cfIndex);
+  channels.absorb(snap->channels);
+  references.absorb(snap->references);
+  std::vector<std::string> tus;
+  for (const auto &f : snap->meta.files)
+    tus.push_back(f.path);
+  const std::string saved = fuzz::scratchPath("absorbed.vycs");
+  if (SnapshotIO::save(saved, graph, cf, snap->meta, channels, references,
+                       nullptr, /*durable=*/false))
+    (void)SnapshotIO::load(saved, nullptr, LoadMode::ReadOnly);
+  // The accumulator owns the absorbed TUs' facts and can drop them.
+  graph.removeTUs(tus);
+  cf.removeTUs(tus);
+  channels.removeTUs(tus);
+  references.removeTUs(tus);
 }
 
 void exerciseReadOnly(const std::string &path) {
@@ -122,6 +157,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   const std::string path = fuzz::scratchPath("input.vycs");
   fuzz::writeScratch(path, image);
   exerciseMutable(path);
+  exerciseAbsorbOnly(path);
   exerciseReadOnly(path);
   return 0;
 }

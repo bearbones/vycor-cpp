@@ -65,8 +65,12 @@ public:
     const auto hash = hashText(s);
     {
       std::shared_lock lock(mutex_);
-      if (auto id = findLocked(s, hash))
-        return *id;
+      // A table installed unindexed is indexed by its first intern, under
+      // the write lock below, rather than scanned here on every call.
+      const bool unindexed = index_.empty() && !strings_.empty();
+      if (!unindexed)
+        if (auto id = findLocked(s, hash))
+          return *id;
     }
     std::unique_lock lock(mutex_);
     return internLocked(s, hash);
@@ -143,6 +147,22 @@ public:
     return true;
   }
 
+  /// Install a string table for reading by id only: positions become the
+  /// ids, and resolve, forEachString and size work as after
+  /// installStrings, but no hash index is built. For a table whose one
+  /// reader copies it into another interner (a shard loaded to be
+  /// absorbed). find and intern stay correct on such a table (find scans
+  /// it; the first intern builds the index) but are not what it is for.
+  /// Only valid on an empty interner, like installStrings.
+  bool installStringsUnindexed(std::vector<std::string> strings) {
+    std::unique_lock lock(mutex_);
+    if (!strings_.empty())
+      return false;
+    for (auto &s : strings)
+      strings_.push_back(std::move(s));
+    return true;
+  }
+
   /// Total bytes of interned string payload (excludes container overhead).
   /// For memory diagnostics; O(n).
   size_t payloadBytes() const {
@@ -184,12 +204,29 @@ private:
   }
 
   std::optional<Id> findLocked(std::string_view text, uint32_t hash) const noexcept {
-    if (index_.empty())
+    if (index_.empty()) {
+      // No index: an empty interner, or a table installed unindexed.
+      for (size_t id = 0; id < strings_.size(); ++id)
+        if (std::string_view(strings_[id]) == text)
+          return static_cast<Id>(id);
       return std::nullopt;
+    }
     const Bucket &bucket = index_[findSlot(text, hash)];
     if (bucket.hash)
       return bucket.id;
     return std::nullopt;
+  }
+
+  // Build the index of a table installed without one. The first of two
+  // equal strings keeps its id, as in installStrings.
+  void indexStrings() {
+    reserveFor(strings_.size());
+    for (size_t id = 0; id < strings_.size(); ++id) {
+      const uint32_t hash = hashText(strings_[id]);
+      const size_t pos = findSlot(strings_[id], hash);
+      if (!index_[pos].hash)
+        index_[pos] = {hash, static_cast<Id>(id)};
+    }
   }
 
   void reserveFor(size_t entries) {
@@ -216,6 +253,8 @@ private:
 
   Id internLocked(std::string_view text, uint32_t hash) {
     size_t pos = 0;
+    if (index_.empty() && !strings_.empty())
+      indexStrings(); // installed unindexed
     if (!index_.empty()) {
       pos = findSlot(text, hash);
       if (index_[pos].hash)

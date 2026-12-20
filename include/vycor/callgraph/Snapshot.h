@@ -174,9 +174,23 @@ struct SnapshotLoadStats {
 /// provenance (edgeIndex_, tuEdges_, nodeContributors_, tuNodes_), the
 /// ControlFlowIndex set-dedup keys and per-TU map, ChannelIndex's per-TU
 /// map — none of which a query reads (docs/megascope-cli-review.md §3.1.2).
-/// A read-only graph ignores a later mutation and warns once; `index` and
-/// worker shards must load Mutable.
-enum class LoadMode { Mutable, ReadOnly };
+/// A read-only graph ignores a later mutation and warns once; `index`
+/// must load Mutable.
+///
+/// AbsorbOnly is for a shard that is loaded to be merged into another
+/// index and dropped (`merge`, the parent of an isolated bake). It decodes
+/// what the absorb functions read from their argument: the string tables
+/// by id, the node, edge, context, channel and reference records, the
+/// relation maps and the per-TU provenance. It builds none of the lookup
+/// structures a query or a mutation of the shard itself would need (the
+/// interners' hash indexes, the by-name index, the edge dedup table, the
+/// adjacency lists, the per-TU node lists, the control-flow lookup maps
+/// and set-dedup keys). The result is valid only as the argument of
+/// CallGraph::absorb, ControlFlowIndex::absorb, ChannelIndex::absorb and
+/// ReferenceIndex::absorb: its graph answers no query and ignores
+/// mutation like a read-only one, and its control-flow index must not be
+/// queried or added to.
+enum class LoadMode { Mutable, ReadOnly, AbsorbOnly };
 
 class SnapshotIO {
 public:

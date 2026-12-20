@@ -539,9 +539,14 @@ its records either: the section keeps them sorted by call site with
 by-caller / by-callee orders and a string-sorted id table after them,
 and `ControlFlowIndex` answers every query from the mapped file
 (`isMapped()`; `docs/control-flow-access.md` has the layout, the
-measurements behind it, and the parity tests). `index`, `merge`, and
-worker shards load `Mutable` and everything — the records decoded into
-the resident form, the orders skipped. The bake's `--entry-point` list
+measurements behind it, and the parity tests). `index` and the first
+shard of a `merge` or an isolated bake load `Mutable` and everything —
+the records decoded into the resident form, the orders skipped. Every
+later shard, which is only read by `absorb` and dropped, loads
+`AbsorbOnly`: the same records, strings and per-TU provenance, and none
+of the lookup structures (interner hash indexes, by-name index, edge
+dedup table, adjacency lists, control-flow lookup maps); such an index
+answers no query (`callgraph/Snapshot.h`, `LoadMode`). The bake's `--entry-point` list
 is recorded in the meta and is the default for queries that pass none.
 
 `main.cpp` peels the verb off argv (and peels direct compiler flags after

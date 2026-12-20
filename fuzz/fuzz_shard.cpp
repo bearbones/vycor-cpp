@@ -17,7 +17,7 @@
 // processes: phase-1 index shards (readCheckIndexShard), phase-2
 // diagnostics shards (readCheckDiagShard), and the merged-index handoff
 // (readGlobalIndexFile). (megascope's bake shards are index files: see
-// fuzz_snapshot, whose Mutable leg is the shard merge.)
+// fuzz_snapshot, whose Mutable and AbsorbOnly legs are the shard merge.)
 //
 // Input: one flags byte, then the file image. The reader is chosen by the
 // image's magic, or by flags bits 0-1 when the magic is none of the
