@@ -23,6 +23,7 @@
 #include "vycor/check/HotPathEffects.h"
 #include "vycor/check/Indexer.h"
 #include "vycor/check/Report.h"
+#include "vycor/callgraph/RetainUntilExit.h"
 #include "vycor/callgraph/BuildStats.h"
 #include "vycor/callgraph/CallGraphBuilder.h"
 #include "vycor/callgraph/ControlFlowIndex.h"
@@ -1911,13 +1912,15 @@ int main(int argc, const char **argv) {
         llvm::errs() << "megascope: --bake-worker requires --worker-out\n";
         return 1;
       }
-      auto baked = vycor::bakeIndexes(
-          *compDb, files, collapsePaths, MegascopeThreads, pchPtr, sysroot,
-          lockCfg, /*stats=*/nullptr,
-          [](const std::string &f) {
-            llvm::errs() << "WORKER-TU " << f << "\n";
-          },
-          channelCfg);
+      // Not destroyed at exit: see RetainUntilExit.h.
+      auto &baked = *vycor::retainUntilExit(
+          new vycor::BakedIndexes(vycor::bakeIndexes(
+              *compDb, files, collapsePaths, MegascopeThreads, pchPtr,
+              sysroot, lockCfg, /*stats=*/nullptr,
+              [](const std::string &f) {
+                llvm::errs() << "WORKER-TU " << f << "\n";
+              },
+              channelCfg)));
       vycor::SnapshotMeta meta;
       meta.collapsePaths = collapsePaths;
       meta.lockAllowlist = lockCfg.userAllowlist;
@@ -1940,10 +1943,18 @@ int main(int argc, const char **argv) {
       return 0;
     }
 
-    vycor::CallGraph graph;
-    vycor::ControlFlowIndex cfIndex;
-    vycor::ChannelIndex channels;
-    vycor::ReferenceIndex references;
+    // Not destroyed at exit: see RetainUntilExit.h.
+    struct BuiltIndexes {
+      vycor::CallGraph graph;
+      vycor::ControlFlowIndex cfIndex;
+      vycor::ChannelIndex channels;
+      vycor::ReferenceIndex references;
+    };
+    auto *built = vycor::retainUntilExit(new BuiltIndexes);
+    vycor::CallGraph &graph = built->graph;
+    vycor::ControlFlowIndex &cfIndex = built->cfIndex;
+    vycor::ChannelIndex &channels = built->channels;
+    vycor::ReferenceIndex &references = built->references;
     bool needFullBuild = true;
     // Set when a bake parsed nothing it was asked to: its result must not
     // replace the index (SnapshotIO::unpublishableBake).

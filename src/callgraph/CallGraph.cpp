@@ -138,10 +138,9 @@ void CallGraph::addNode(CallGraphNode node, const std::string &tuPath) {
       interner_.internBatch<2>({node.usr, node.qualifiedName});
   auto it = nodes_.find(nameId);
   if (it == nodes_.end()) {
-    auto &candidates = byName_[displayId];
-    if (std::find(candidates.begin(), candidates.end(), nameId) ==
-        candidates.end())
-      candidates.push_back(nameId);
+    // A usr is in its display name's list exactly while its node is
+    // registered, so a new node's usr is not there yet.
+    byName_[displayId].push_back(nameId);
     nodes_.emplace(nameId, std::move(node));
   } else {
     if (!node.file.empty())
@@ -159,7 +158,7 @@ void CallGraph::addNode(CallGraphNode node, const std::string &tuPath) {
   }
   if (!tuPath.empty()) {
     SId tuId = contributorId(tuPath);
-    if (nodeContributors_[nameId].insert(tuId).second)
+    if (nodeContributors_[nameId].insert(tuId))
       tuNodes_[tuId].push_back(nameId);
   }
 }
@@ -271,7 +270,7 @@ void CallGraph::addEdge(CallGraphEdge edge, const std::string &tuPath) {
     outEdges_[se.caller].push_back(idx);
     inEdges_[se.callee].push_back(idx);
     edges_.push_back(se);
-    edgeIndex_.emplace(key, idx);
+    edgeIndex_.try_emplace(key, idx);
     ++liveEdgeCount_;
   }
   if (!tuPath.empty()) {
@@ -769,6 +768,10 @@ void CallGraph::absorb(const CallGraph &shard) {
   shard.interner_.forEachString(
       [&](const std::string &s) { remap.push_back(interner_.intern(s)); });
 
+  // This graph's node list of a shard TU, found once per TU (the map never
+  // moves a mapped vector).
+  std::vector<std::vector<SId> *> tuNodeLists(remap.size(), nullptr);
+
   // Nodes: addNode's union/backfill semantics (including byName_
   // maintenance), plus contributor provenance.
   for (const auto &[shardNameId, node] : shard.nodes_) {
@@ -776,10 +779,7 @@ void CallGraph::absorb(const CallGraph &shard) {
     auto it = nodes_.find(nameId);
     if (it == nodes_.end()) {
       SId displayId = interner_.intern(node.qualifiedName);
-      auto &candidates = byName_[displayId];
-      if (std::find(candidates.begin(), candidates.end(), nameId) ==
-          candidates.end())
-        candidates.push_back(nameId);
+      byName_[displayId].push_back(nameId);
       nodes_.emplace(nameId, node);
     } else {
       if (!node.file.empty())
@@ -797,10 +797,14 @@ void CallGraph::absorb(const CallGraph &shard) {
     }
     auto cit = shard.nodeContributors_.find(shardNameId);
     if (cit != shard.nodeContributors_.end()) {
+      ContributorSet &contributors = nodeContributors_[nameId];
       for (SId shardTu : cit->second) {
         SId tuId = remap[shardTu];
-        if (nodeContributors_[nameId].insert(tuId).second)
-          tuNodes_[tuId].push_back(nameId);
+        if (!contributors.insert(tuId))
+          continue;
+        if (!tuNodeLists[shardTu])
+          tuNodeLists[shardTu] = &tuNodes_[tuId];
+        tuNodeLists[shardTu]->push_back(nameId);
       }
     }
   }
@@ -828,7 +832,7 @@ void CallGraph::absorb(const CallGraph &shard) {
       idx = edges_.size();
       outEdges_[se.caller].push_back(idx);
       inEdges_[se.callee].push_back(idx);
-      edgeIndex_.emplace(key, idx);
+      edgeIndex_.try_emplace(key, idx);
       edges_.push_back(se);
       ++liveEdgeCount_;
     }
@@ -985,7 +989,8 @@ void CallGraph::compact() {
     return;
   }
   std::deque<StoredEdge> newEdges;
-  std::unordered_map<EdgeKey, size_t, EdgeKeyHash> newIndex;
+  llvm::DenseMap<EdgeKey, size_t, EdgeKeyInfo> newIndex;
+  newIndex.reserve(liveEdgeCount_);
   EdgeLists newOut;
   EdgeLists newIn;
 
@@ -1000,7 +1005,7 @@ void CallGraph::compact() {
     remap.emplace(old, neu);
     newOut[edge.caller].push_back(neu);
     newIn[edge.callee].push_back(neu);
-    newIndex.emplace(keyOf(edge), neu);
+    newIndex.try_emplace(keyOf(edge), neu);
     newEdges.push_back(edge);
   }
 

@@ -15,6 +15,9 @@
 
 #pragma once
 
+#include "llvm/Support/Compiler.h"
+
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -114,13 +117,26 @@ public:
       return false;
     StringInterner installed;
     installed.reserveFor(strings.size());
-    for (auto &s : strings) {
-      const uint32_t hash = hashText(s);
-      const size_t pos = installed.findSlot(s, hash);
-      const Id id = static_cast<Id>(installed.strings_.size());
-      installed.strings_.push_back(std::move(s));
-      if (!installed.index_[pos].hash)
-        installed.index_[pos] = {hash, id};
+    // A large table's index does not fit the cache, so the strings are
+    // hashed a block at a time and each home bucket is fetched before the
+    // block's probes run.
+    constexpr size_t kBlock = 16;
+    uint32_t hashes[kBlock];
+    for (size_t base = 0; base < strings.size(); base += kBlock) {
+      const size_t count = std::min(kBlock, strings.size() - base);
+      const size_t mask = installed.index_.size() - 1;
+      for (size_t i = 0; i < count; ++i) {
+        hashes[i] = hashText(strings[base + i]);
+        LLVM_PREFETCH(&installed.index_[hashes[i] & mask], 1, 3);
+      }
+      for (size_t i = 0; i < count; ++i) {
+        std::string &s = strings[base + i];
+        const size_t pos = installed.findSlot(s, hashes[i]);
+        const Id id = static_cast<Id>(installed.strings_.size());
+        installed.strings_.push_back(std::move(s));
+        if (!installed.index_[pos].hash)
+          installed.index_[pos] = {hashes[i], id};
+      }
     }
     strings_.swap(installed.strings_);
     index_.swap(installed.index_);

@@ -20,9 +20,10 @@ namespace vycor {
 
 /// Keep `p` allocated, never freed, until the process exits — for the
 /// objects this codebase leaks on purpose:
-///   - a loaded or baked index in a one-shot query process (destroying
+///   - the index a one-shot process loaded, baked or merged: a query
+///     verb's, `diff`'s, `merge`'s, `index`'s, a bake worker's (destroying
 ///     maps with millions of entries costs seconds at exit and buys
-///     nothing; MegascopeCli.cpp, DiffVerb.cpp);
+///     nothing; MegascopeCli.cpp, DiffVerb.cpp, main.cpp);
 ///   - a crashed parse's TU-local indexes, which may be torn and hold a
 ///     lock, so they are neither merged nor destroyed (CrashGuard.h).
 /// Recording the pointer keeps the object reachable from a global, which

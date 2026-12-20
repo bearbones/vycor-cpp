@@ -1341,7 +1341,9 @@ int runMergeVerb(llvm::ArrayRef<std::string> args, llvm::StringRef indexFlag,
   mergeOpts.allowMismatch = o.allowMismatch;
   mergeOpts.entryPoints = entryPoints;
   std::string mergeError;
-  auto merged = SnapshotIO::merge(o.inputs, mergeOpts, &mergeError);
+  // Not destroyed at exit: see RetainUntilExit.h.
+  auto &merged = *retainUntilExit(new std::optional<SnapshotData>(
+      SnapshotIO::merge(o.inputs, mergeOpts, &mergeError)));
   if (!merged) {
     err << "megascope merge: " << mergeError << "\n";
     return kExitIndex;
