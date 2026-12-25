@@ -1668,6 +1668,104 @@ void bad(Adapter *a) {
   CHECK(lines(found) == Lines{"drop.cpp:5"});
 }
 
+TEST_CASE("allocator-mismatch: values that arrive another way",
+          "[check][allocator-mismatch]") {
+  const auto found = allocators({{"use.cpp", R"cpp(
+#include <cstdlib>
+#include <new>
+#include <utility>
+struct Default { char *data = new char[4]; void set() { data = (char *)malloc(4); }
+                 ~Default() { delete[] data; } };
+struct Swapped { char *data; };
+void set(Swapped &s) { s.data = (char *)malloc(4); }
+void drop(Swapped &s) { char *t = new char[3]; std::swap(s.data, t); delete[] s.data; }
+struct Exchanged { char *data; };
+void set(Exchanged &s) { s.data = (char *)malloc(4); }
+void drop(Exchanged &s) { std::exchange(s.data, new char[3]); delete[] s.data; }
+struct Library { char *data; };
+void set(Library &s) { s.data = (char *)malloc(4); }
+void decode(Library *out);
+void drop() { Library s; decode(&s); delete[] s.data; }
+struct Bound { char *data; int n; };
+void set(Bound &s) { s.data = (char *)malloc(4); }
+void fill(Bound &s) { auto &[d, n] = s; d = new char[3]; }
+void drop(Bound &s) { delete[] s.data; }
+struct Pointed { char *data; };
+void set(Pointed &s) { s.data = (char *)malloc(4); }
+void fill(Pointed &s) { char *Pointed::*m = &Pointed::data; s.*m = new char[3]; }
+void drop(Pointed &s) { delete[] s.data; }
+
+struct Node { Node *next; };
+void free(Node *n) { delete n; }
+void own_free() { Node *n = new Node; free(n); }
+static char *strndup(const char *, int n) { return new char[n]; }
+struct Name { char *text; };
+void own_strndup(Name &n, const char *s) { n.text = strndup(s, 3); delete[] n.text; }
+
+// Found: line 34 on.
+struct Seen { char *data = new char[4]; Seen() {} ~Seen() { ::free(data); } };
+struct Quiet { char *data; };
+void set(Quiet &q) { q.data = new (std::nothrow) char[4]; }
+void drop(Quiet &q) { ::free(q.data); }
+void release(void *v) { char *p = static_cast<char *>(v); delete[] p; }
+void release_and_clear(char *v) { delete[] v; v = nullptr; }
+struct Handed { char *data; };
+void set(Handed &h) { h.data = (char *)malloc(4); }
+void drop(Handed &h) { release(h.data); }
+void drop_too(Handed &h) { release_and_clear(h.data); }
+)cpp"},
+                                 {"replaced.cpp", R"cpp(
+#include <cstdlib>
+#include <new>
+void *operator new(std::size_t n) { return malloc(n); }
+void operator delete(void *p) noexcept { free(p); }
+struct T { int x; };
+void f() { T *t = new T; t->~T(); ::operator delete(t); }
+)cpp"}});
+  CHECK(lines(found) ==
+        Lines{"use.cpp:34", "use.cpp:37", "use.cpp:42", "use.cpp:43"});
+}
+
+TEST_CASE("allocator-mismatch: what decides whether a function releases",
+          "[check][allocator-mismatch]") {
+  const auto found = allocators({{"use.c", R"cpp(
+void *vmalloc(unsigned long); void kfree(const void *); void pool_put(void *);
+#define USE_POOL 1
+struct node { int slab, refs; };
+struct holder { struct node *a, *b, *c, *d; struct { int x; } *odd; };
+static void put(struct node *n) { if (n->slab) { kfree(n); return; } pool_put(n); }
+static void put_configured(struct node *n) { if (USE_POOL) pool_put(n); else kfree(n); }
+static void put_counted(struct node *n) { if (!n) return; if (--n->refs == 0) kfree(n); }
+void f(struct holder *h) {
+  h->a = vmalloc(8); h->b = vmalloc(8); h->c = vmalloc(8); h->odd = vmalloc(8);
+  put(h->a);
+  put_configured(h->b);
+  put_counted(h->c);
+  kfree(((__typeof__(h->odd))h->odd));
+  kfree(&(*(__typeof__(*h->odd) *)h->odd));
+}
+)cpp"}});
+  CHECK(lines(found) == Lines{"use.c:13", "use.c:14"});
+  for (const Diagnostic &diag : found)
+    for (const std::string &entity : diag.entities)
+      CHECK(entity.find('/') == std::string::npos);
+}
+
+TEST_CASE("allocator-mismatch: many locals that hold each other",
+          "[check][allocator-mismatch]") {
+  std::string text = "#include <cstdlib>\nvoid f(int n) {\n  char *p0 = "
+                     "(char *)malloc(1);\n";
+  for (int i = 1; i <= 16; ++i) {
+    const std::string to = "p" + std::to_string(i),
+                      from = "p" + std::to_string(i - 1);
+    text += "  char *" + to + " = " + from + ";\n";
+    for (int k = 0; k < 5; ++k)
+      text += "  if (n) " + to + " = " + from + ";\n";
+  }
+  const auto found = allocators({{"use.cpp", text + "  delete[] p9;\n}\n"}});
+  CHECK(found.size() == 1);
+}
+
 TEST_CASE("allocator-mismatch: allocators of a class or a namespace are not "
           "the library's",
           "[check][allocator-mismatch]") {

@@ -18,6 +18,8 @@
 #include "vycor/check/FactAst.h"
 #include "vycor/check/GlobalIndex.h"
 
+#include "clang/AST/ExprCXX.h"
+
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringSet.h"
@@ -119,6 +121,12 @@ std::string familyNames(uint32_t families) {
 //   Frees    str node (a parameter), num accepts, str name
 //   Relays   str node (a parameter), str node (the callee's parameter)
 //   MayRelay the same, under a condition on something else
+//   Fields   str record, num n, n * str node
+//              the pointer members of a record
+//   Fills    str fn, str record
+//              a function without a body here is given such a record
+//   Defines  str fn
+//              a function that takes one, and has a body here
 // ---------------------------------------------------------------------------
 
 enum RecordKind : uint32_t {
@@ -128,6 +136,9 @@ enum RecordKind : uint32_t {
   kFrees,
   kRelays,
   kMayRelay,
+  kFields,
+  kFills,
+  kDefines,
 };
 
 struct Sources {
@@ -153,6 +164,9 @@ public:
     forEachInitializer(context_, [&](const clang::NamedDecl *at,
                                      const clang::Expr *init) {
       start(at, nullptr);
+      if (const auto *field = llvm::dyn_cast<clang::FieldDecl>(at);
+          field && isObjectPointer(field->getType()))
+        value(fieldNode(field), init);
       forEachStmt(init, [&](const clang::Stmt *stmt) { read(stmt); });
     });
   }
@@ -163,7 +177,7 @@ private:
            !type->isFunctionPointerType();
   }
 
-  static llvm::StringRef plainName(const clang::FunctionDecl *fn) {
+  llvm::StringRef plainName(const clang::FunctionDecl *fn) const {
     const clang::IdentifierInfo *id = fn ? fn->getIdentifier() : nullptr;
     if (!id)
       return {};
@@ -171,7 +185,67 @@ private:
     const clang::DeclContext *in = fn->getDeclContext()->getRedeclContext();
     if (!in->isTranslationUnit() && !in->isStdNamespace())
       return {};
-    return id->getName();
+    // The C library's have C linkage, and no body among the sources. The
+    // kernel's are its own, some with a body in a header.
+    const llvm::StringRef name = id->getName();
+    const clang::FunctionDecl *body = nullptr;
+    if (((allocationFamily(name) | releaseFamily(name).accepts) & kMalloc) &&
+        !in->isStdNamespace() &&
+        (!fn->isExternC() ||
+         (fn->hasBody(body) && !names_.inSystemHeader(body->getLocation()))))
+      return {};
+    return name;
+  }
+
+  static bool isNothrow(const clang::Expr *arg) {
+    const auto *record = arg->getType()->getAsCXXRecordDecl();
+    return record && record->getIdentifier() &&
+           record->getName() == "nothrow_t" && record->isInStdNamespace();
+  }
+
+  static bool allocatesOrReleases(const clang::FunctionDecl *fn) {
+    const clang::OverloadedOperatorKind op = fn->getOverloadedOperator();
+    return op == clang::OO_New || op == clang::OO_Array_New ||
+           op == clang::OO_Delete || op == clang::OO_Array_Delete;
+  }
+
+  // The record behind a parameter that lets its members be assigned, when
+  // it has any that are pointers.
+  const clang::RecordDecl *assignable(clang::QualType type) const {
+    if (!type->isPointerType() && !type->isLValueReferenceType())
+      return nullptr;
+    type = type->getPointeeType();
+    const clang::RecordDecl *record =
+        type.isConstQualified() ? nullptr : type->getAsRecordDecl();
+    record = record ? record->getDefinition() : nullptr;
+    if (!record || std::none_of(record->field_begin(), record->field_end(),
+                                [](const clang::FieldDecl *field) {
+                                  return isObjectPointer(field->getType());
+                                }))
+      return nullptr;
+    return record;
+  }
+
+  void filled(llvm::StringRef callee, const clang::RecordDecl *record) {
+    const llvm::StringRef key = names_.key(record);
+    if (key.empty() || callee.empty() ||
+        !fills_.insert((callee + "|" + key).str()).second)
+      return;
+    if (records_.insert(key).second) {
+      std::vector<std::string> nodes;
+      for (const clang::FieldDecl *field : record->fields())
+        if (isObjectPointer(field->getType()))
+          if (std::string node = fieldNode(field); !node.empty())
+            nodes.push_back(std::move(node));
+      out_.num(kFields);
+      out_.str(key);
+      out_.num(nodes.size());
+      for (const std::string &node : nodes)
+        out_.str(node);
+    }
+    out_.num(kFills);
+    out_.str(callee);
+    out_.str(key);
   }
 
   std::string fieldNode(const clang::FieldDecl *field) {
@@ -192,14 +266,17 @@ private:
                                     clang::Expr::NPC_ValueDependentIsNotNull))
       return {};
     expr = stripCasts(expr);
+    if (const auto *init = llvm::dyn_cast<clang::CXXDefaultInitExpr>(expr))
+      return sourcesOf(init->getExpr(), depth + 1);
     if (expr->isNullPointerConstant(context_,
                                     clang::Expr::NPC_ValueDependentIsNotNull))
       return {};
     if (const auto *made = llvm::dyn_cast<clang::CXXNewExpr>(expr)) {
       const clang::FunctionDecl *op = made->getOperatorNew();
       // Placement new, and a class's own allocator, are not the family.
-      if (made->getNumPlacementArgs() != 0 || !op ||
-          op->isCXXClassMember())
+      const unsigned placed = made->getNumPlacementArgs();
+      if (!op || op->isCXXClassMember() || placed > 1 ||
+          (placed == 1 && !isNothrow(made->getPlacementArg(0))))
         return unknown();
       return {made->isArray() ? kNewArray : kNew, {}};
     }
@@ -217,7 +294,7 @@ private:
     }
     if (const auto *call = llvm::dyn_cast<clang::CallExpr>(expr)) {
       const clang::FunctionDecl *callee = calleeOf(call);
-      if (!callee)
+      if (!callee || allocatesOrReleases(callee))
         return unknown();
       const llvm::StringRef name = plainName(callee);
       if (const uint32_t family = allocationFamily(name))
@@ -236,17 +313,19 @@ private:
         return unknown();
       return {0, {("R" + key).str()}};
     }
-    if (const auto *member = llvm::dyn_cast<clang::MemberExpr>(expr)) {
-      const auto *field =
-          llvm::dyn_cast<clang::FieldDecl>(member->getMemberDecl());
-      const std::string node = field ? fieldNode(field) : std::string();
+    if (const clang::FieldDecl *field = pointerField(expr)) {
+      const std::string node = fieldNode(field);
       return node.empty() ? unknown() : Sources{0, {node}};
     }
     if (const auto *ref = llvm::dyn_cast<clang::DeclRefExpr>(expr)) {
       const auto *var = llvm::dyn_cast<clang::VarDecl>(ref->getDecl());
       if (!var || llvm::isa<clang::ParmVarDecl>(var) ||
           var->hasGlobalStorage() || var->getDeclContext() != fn_ ||
-          unclear_.contains(var) || !visiting_.insert(var).second)
+          unclear_.contains(var))
+        return unknown();
+      if (auto it = known_.find(var); it != known_.end())
+        return it->second;
+      if (!visiting_.insert(var).second)
         return unknown();
       Sources out;
       auto it = values_.find(var);
@@ -256,6 +335,7 @@ private:
         for (const clang::Expr *value : it->second)
           out.add(sourcesOf(value, depth + 1));
       visiting_.erase(var);
+      known_[var] = out;
       return out;
     }
     return unknown();
@@ -263,32 +343,42 @@ private:
 
   // ---- functions ------------------------------------------------------
 
+  // A parameter, and the locals that only hold it.
+  using Variables = llvm::SmallVector<const clang::ValueDecl *, 2>;
+
   void start(const clang::NamedDecl *at, const clang::FunctionDecl *fn) {
     at_ = at;
     fn_ = fn;
     values_.clear();
+    known_.clear();
     unclear_.clear();
     changed_.clear();
     conditions_.clear();
   }
 
   // Whether a function that releases or passes on this parameter always
-  // does, but for tests of the parameter itself: another one may say what
-  // the memory is.
-  bool always(const clang::Stmt *stmt, const clang::Expr *param) const {
-    const clang::VarDecl *var = variableIn(stripCasts(param));
+  // does, but for tests of the parameter itself, and of a count in it: any
+  // other may say what the memory is.
+  bool always(const clang::Stmt *stmt, const Variables &names) const {
     bool always = true;
     const auto look = [&](const clang::Expr *condition) {
-      if (!condition) {
-        always = false;
-        return;
-      }
-      forEachStmt(condition, [&](const clang::Stmt *inner) {
-        if (const auto *ref = llvm::dyn_cast<clang::DeclRefExpr>(inner))
-          always = always && ref->getDecl() == var;
-        else if (llvm::isa<clang::CXXThisExpr>(inner))
-          always = false;
-      });
+      bool named = false, member = false, counts = false;
+      if (condition)
+        forEachStmt(condition, [&](const clang::Stmt *inner) {
+          if (const auto *ref = llvm::dyn_cast<clang::DeclRefExpr>(inner)) {
+            const bool same = llvm::is_contained(names, ref->getDecl());
+            named = named || same;
+            always = always && same;
+          } else if (llvm::isa<clang::CXXThisExpr>(inner)) {
+            always = false;
+          } else if (llvm::isa<clang::MemberExpr>(inner)) {
+            member = true;
+          } else if (const auto *op =
+                         llvm::dyn_cast<clang::UnaryOperator>(inner)) {
+            counts = counts || op->isIncrementDecrementOp();
+          }
+        });
+      always = always && named && (counts || !member);
     };
     conditions_.around(stmt, look);
     for (const auto &[condition, at] : conditions_.tests())
@@ -300,6 +390,13 @@ private:
 
   void function(const clang::FunctionDecl *fn) {
     start(fn, fn);
+    if (std::any_of(fn->param_begin(), fn->param_end(),
+                    [&](const clang::ParmVarDecl *param) {
+                      return assignable(param->getType()) != nullptr;
+                    })) {
+      out_.num(kDefines);
+      out_.str(names_.key(fn));
+    }
     forEachStmt(fn, [&](const clang::Stmt *stmt) {
       survey(stmt);
       conditions_.survey(stmt);
@@ -336,7 +433,11 @@ private:
     } else if (const auto *op = llvm::dyn_cast<clang::BinaryOperator>(stmt)) {
       if (const clang::VarDecl *var =
               op->isAssignmentOp() ? local(op->getLHS()) : nullptr) {
-        changed_.insert(var);
+        // delete p; p = nullptr;
+        if (op->getOpcode() != clang::BO_Assign ||
+            !op->getRHS()->isNullPointerConstant(
+                context_, clang::Expr::NPC_ValueDependentIsNotNull))
+          changed_.insert(var);
         if (op->getOpcode() == clang::BO_Assign)
           values_[var].push_back(op->getRHS());
         else
@@ -393,8 +494,17 @@ private:
   }
 
   void read(const clang::Stmt *stmt) {
-    // Bound to a reference: the callee may store anything, except that a
-    // swap or an exchange moves values between members of one kind.
+    if (const auto *call = llvm::dyn_cast<clang::CallExpr>(stmt);
+        call && call->getNumArgs() == 2) {
+      const llvm::StringRef to = plainName(calleeOf(call));
+      const clang::FieldDecl *first = pointerField(call->getArg(0));
+      const clang::FieldDecl *second = pointerField(call->getArg(1));
+      if (first && (to == "swap" || to == "exchange"))
+        value(fieldNode(first), call->getArg(1));
+      if (second && to == "swap")
+        value(fieldNode(second), call->getArg(0));
+    }
+    // Bound to a reference: the callee may store anything.
     if (const auto *expr = llvm::dyn_cast<clang::Expr>(stmt))
       forEachReference(expr, [&](const clang::Expr *arg, llvm::StringRef to) {
         if (const clang::FieldDecl *field = pointerField(arg);
@@ -419,7 +529,12 @@ private:
           if (const clang::FieldDecl *field = pointerField(var->getInit()))
             value(fieldNode(field), nullptr);
     } else if (const auto *list = llvm::dyn_cast<clang::InitListExpr>(stmt)) {
-      initializer(list);
+      if (const clang::InitListExpr *semantic = list->getSemanticForm())
+        list = semantic;
+      initializer(list->getType(), list->inits());
+    } else if (const auto *list =
+                   llvm::dyn_cast<clang::CXXParenListInitExpr>(stmt)) {
+      initializer(list->getType(), list->getInitExprs());
     } else if (const auto *ret = llvm::dyn_cast<clang::ReturnStmt>(stmt)) {
       if (!ret->getRetValue() || !fn_)
         return;
@@ -440,18 +555,25 @@ private:
   }
 
   static const clang::FieldDecl *pointerField(const clang::Expr *expr) {
-    const auto *member =
-        llvm::dyn_cast<clang::MemberExpr>(expr->IgnoreParens());
-    const auto *field =
-        member ? llvm::dyn_cast<clang::FieldDecl>(member->getMemberDecl())
-               : nullptr;
+    expr = expr->IgnoreParens();
+    const clang::ValueDecl *decl = nullptr;
+    if (const auto *ref = llvm::dyn_cast<clang::DeclRefExpr>(expr)) {
+      decl = ref->getDecl(); // &Image::data, or a name bound to a member
+      if (const auto *bound = llvm::dyn_cast<clang::BindingDecl>(decl);
+          bound && bound->getBinding()) {
+        expr = bound->getBinding()->IgnoreParens();
+        decl = nullptr;
+      }
+    }
+    if (const auto *member = llvm::dyn_cast<clang::MemberExpr>(expr))
+      decl = member->getMemberDecl();
+    const auto *field = llvm::dyn_cast_or_null<clang::FieldDecl>(decl);
     return field && isObjectPointer(field->getType()) ? field : nullptr;
   }
 
-  void initializer(const clang::InitListExpr *list) {
-    if (const clang::InitListExpr *semantic = list->getSemanticForm())
-      list = semantic;
-    const auto *record = list->getType()->getAsRecordDecl();
+  template <class Inits>
+  void initializer(clang::QualType type, const Inits &inits) {
+    const auto *record = type->getAsRecordDecl();
     if (!record || record->isUnion())
       return;
     unsigned at = 0;
@@ -460,9 +582,9 @@ private:
     for (const clang::FieldDecl *field : record->fields()) {
       if (field->isBitField() && !field->getDeclName())
         continue;
-      if (at >= list->getNumInits())
+      if (at >= inits.size())
         break;
-      const clang::Expr *init = list->getInit(at++);
+      const clang::Expr *init = inits[at++];
       if (isObjectPointer(field->getType()) &&
           !llvm::isa<clang::ImplicitValueInitExpr>(init))
         value(fieldNode(field), init);
@@ -490,11 +612,23 @@ private:
     out_.str(expr ? names_.at(expr->getExprLoc()) : std::string());
   }
 
-  std::string parameterNode(const clang::Expr *expr) {
-    const auto *ref = llvm::dyn_cast<clang::DeclRefExpr>(stripCasts(expr));
-    const auto *param =
-        ref ? llvm::dyn_cast<clang::ParmVarDecl>(ref->getDecl()) : nullptr;
-    if (!param || !fn_ || param->getDeclContext() != fn_ || changed_.contains(param))
+  std::string parameterNode(const clang::Expr *expr, Variables &names) {
+    const clang::ParmVarDecl *param = nullptr;
+    for (unsigned step = 0; !param && step < 8; ++step) {
+      const clang::VarDecl *var = variableIn(stripCasts(expr));
+      if (!var || !fn_ || var->getDeclContext() != fn_)
+        return {};
+      names.push_back(var);
+      param = llvm::dyn_cast<clang::ParmVarDecl>(var);
+      if (param)
+        break;
+      auto held = values_.find(var); // a local that only holds it
+      if (held == values_.end() || held->second.size() != 1 ||
+          unclear_.contains(var) || var->hasGlobalStorage())
+        return {};
+      expr = held->second.front();
+    }
+    if (!param || changed_.contains(param))
       return {};
     return ("P" + llvm::Twine(param->getFunctionScopeIndex()) + ":" +
             names_.key(fn_))
@@ -509,6 +643,10 @@ private:
     stripCasts(expr)->printPretty(os, nullptr, context_.getPrintingPolicy());
     os.flush();
     std::replace(text.begin(), text.end(), '\n', ' ');
+    // A type without a name is printed with where it is.
+    if (text.find("(unnamed ") != std::string::npos ||
+        text.find("(anonymous ") != std::string::npos)
+      text = "a pointer";
     if (text.size() > 60)
       text = text.substr(0, 57) + "...";
     out_.str(text);
@@ -522,10 +660,11 @@ private:
   // of the function.
   void release(const Release &what, const clang::Expr *expr,
                const clang::Expr *at) {
-    if (const std::string node = parameterNode(expr); !node.empty()) {
+    Variables names;
+    if (const std::string node = parameterNode(expr, names); !node.empty()) {
       out_.num(kFrees);
       out_.str(node);
-      out_.num(always(at, expr) ? what.accepts : 0); // 0: may, or may not
+      out_.num(always(at, names) ? what.accepts : 0); // 0: may, or may not
       out_.str(what.name);
       return;
     }
@@ -549,10 +688,17 @@ private:
       release(what, call->getArg(0), call);
       return;
     }
-    if (names_.inSystemHeader(callee->getLocation()) || isDispatched(call))
+    if (allocatesOrReleases(callee))
       return;
     const llvm::StringRef key = names_.key(callee);
     const llvm::ArrayRef<const clang::Expr *> args = argumentsOf(call, callee);
+    const clang::FunctionDecl *body = nullptr;
+    if (!callee->hasBody(body) || names_.inSystemHeader(body->getLocation()))
+      for (const clang::ParmVarDecl *param : callee->parameters())
+        if (const clang::RecordDecl *record = assignable(param->getType()))
+          filled(key, record);
+    if (names_.inSystemHeader(callee->getLocation()) || isDispatched(call))
+      return;
     const size_t count = std::min<size_t>(args.size(), callee->getNumParams());
     for (unsigned i = 0; i < count; ++i) {
       const clang::Expr *arg = args[i];
@@ -561,8 +707,9 @@ private:
         continue;
       const std::string to =
           ("P" + llvm::Twine(i) + ":" + key).str();
-      if (const std::string node = parameterNode(arg); !node.empty()) {
-        out_.num(always(call, arg) ? kRelays : kMayRelay);
+      Variables names;
+      if (const std::string node = parameterNode(arg, names); !node.empty()) {
+        out_.num(always(call, names) ? kRelays : kMayRelay);
         out_.str(node);
         out_.str(to);
         continue;
@@ -588,6 +735,9 @@ private:
   llvm::DenseSet<const clang::VarDecl *> unclear_;
   llvm::DenseSet<const clang::VarDecl *> changed_;
   llvm::DenseSet<const clang::VarDecl *> visiting_;
+  llvm::DenseMap<const clang::VarDecl *, Sources> known_;
+  llvm::StringSet<> fills_;
+  llvm::StringSet<> records_;
   Conditions conditions_;
   llvm::StringSet<> visited_;
 };
@@ -617,6 +767,11 @@ public:
   }
 
   void run(std::vector<Diagnostic> &diagnostics) {
+    // A record given to a function without a body: any member may be set.
+    for (const auto &[callee, record] : fills_)
+      if (!defined_.contains(callee))
+        for (llvm::StringRef node : fields_[record])
+          places_[node.str()].families |= kUnknown;
     settleValues();
     settleReleases();
     for (const EventFact &event : events_) {
@@ -714,6 +869,26 @@ private:
         const llvm::StringRef to = in.str();
         if (in.ok())
           relays_[node.str()].emplace(to.str(), kind == kRelays);
+        break;
+      }
+      case kFields: {
+        const llvm::StringRef record = in.str();
+        const std::vector<llvm::StringRef> nodes = readNodes(in);
+        if (in.ok())
+          fields_[record].insert(nodes.begin(), nodes.end());
+        break;
+      }
+      case kFills: {
+        const llvm::StringRef callee = in.str();
+        const llvm::StringRef record = in.str();
+        if (in.ok())
+          fills_.emplace(callee, record);
+        break;
+      }
+      case kDefines: {
+        const llvm::StringRef fn = in.str();
+        if (in.ok())
+          defined_.insert(fn);
         break;
       }
       default:
@@ -829,6 +1004,9 @@ private:
   // With whether each is always reached.
   std::map<std::string, std::set<std::pair<std::string, bool>>> relays_;
   std::vector<EventFact> events_;
+  std::map<llvm::StringRef, std::set<llvm::StringRef>> fields_; // by record
+  std::set<std::pair<llvm::StringRef, llvm::StringRef>> fills_;
+  llvm::StringSet<> defined_;
 };
 
 } // namespace

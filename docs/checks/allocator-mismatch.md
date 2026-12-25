@@ -41,8 +41,10 @@ one delete[] accepts.
 | `vmalloc`, `vzalloc`, ... | `vfree`, `kvfree` |
 | `kvmalloc`, `kvzalloc`, ... | `kvfree` |
 
-A class's own `operator new`, placement `new` and functions of the same
-names in a namespace belong to none.
+A class's own `operator new`, placement `new` other than `std::nothrow`,
+direct calls of `operator new` and `operator delete`, and functions of the
+same names in a namespace, with C++ linkage or with a body among the sources
+belong to none.
 
 ## What is reported
 
@@ -50,11 +52,13 @@ A release whose value is known: every value the member, local variable or
 function result can take, over the whole program, is null or an allocation
 of a family the release does not accept. One value of unknown origin, or
 one the release accepts, is enough to stay silent. A member's value becomes
-unknown when its address is taken or it is bound to a non-const reference.
+unknown when its address is taken, it is bound to a non-const reference, or
+its object is given, by a pointer or reference to its type that is not
+const, to a function whose body is not indexed.
 
 A function releases its parameter when it does so on every path, or only
-tests that parameter first. One that another parameter or a member decides
-has no family.
+tests that parameter, or a count it holds (`if (--n->refs == 0)`), first.
+One that another parameter, a member or a constant decides has no family.
 
 ## Limits
 
@@ -62,7 +66,8 @@ has no family.
   not reported. Which one it holds usually depends on a flag beside it.
 - Members of unions are not tracked.
 - Wrappers whose body is not indexed are unknown.
-- Stores that copy a whole object, and stores through `memcpy`, are not
-  seen.
+- Stores through `memcpy`, or by a function that takes the object as
+  `void *`, are not seen. When such a store is the only one of another
+  family, a release that is right is reported.
 - Enabling the check turns `--checkpoint` off for the whole run. It adds no
   parse.
