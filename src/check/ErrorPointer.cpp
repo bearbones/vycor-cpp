@@ -230,8 +230,7 @@ private:
     if (!call)
       return 0;
     if (const clang::FunctionDecl *callee = calleeOf(call)) {
-      if (const auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(callee);
-          method && method->isVirtual())
+      if (isDispatched(call))
         return 0;
       if (isErrorCast(callee))
         return 0; // the error of another pointer: see returned()
@@ -438,8 +437,9 @@ private:
       else
         break;
     }
-    return stmt && llvm::isa<clang::ReturnStmt, clang::GotoStmt,
-                             clang::BreakStmt, clang::ContinueStmt>(stmt);
+    if (const auto *expr = llvm::dyn_cast_or_null<clang::Expr>(stmt))
+      stmt = stripCasts(expr);
+    return stmt && isExit(stmt);
   }
 
   void binary(const clang::BinaryOperator *op) {
@@ -526,6 +526,8 @@ private:
       return;
     }
     if (isMadeError(callee) || isErrorCast(callee))
+      return;
+    if (isDispatched(call))
       return;
     const llvm::ArrayRef<const clang::Expr *> args = argumentsOf(call, callee);
     const size_t count = std::min<size_t>(args.size(), callee->getNumParams());
