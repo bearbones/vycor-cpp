@@ -16,6 +16,7 @@
 #include "vycor/check/Analyzer.h"
 #include "vycor/check/CallbackUnderLock.h"
 #include "vycor/check/Checkpoint.h"
+#include "vycor/check/FactAst.h"
 #include "vycor/check/FactCheck.h"
 #include "vycor/check/Indexer.h"
 #include "vycor/check/Report.h"
@@ -41,7 +42,6 @@
 #include "clang/AST/ParentMapContext.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/Frontend/CompilerInstance.h"
-#include "clang/Index/USRGeneration.h"
 #include "clang/Tooling/CompilationDatabase.h"
 
 #include "llvm/ADT/StringRef.h"
@@ -379,36 +379,11 @@ AnalyzerVisitor::formatLocation(clang::SourceLocation loc) const {
          std::to_string(col);
 }
 
-namespace {
-
-// A function whose USR carries a byte offset (a lambda's call operator, a
-// local class's method: clang spells their USRs with the location) would
-// make the fingerprint move with every edit above it, so the scope is the
-// nearest enclosing function that is neither.
-bool isStableScope(const clang::FunctionDecl *fn) {
-  if (fn->getParentFunctionOrMethod())
-    return false;
-  if (const auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(fn))
-    if (method->getParent()->isLambda())
-      return false;
-  return true;
-}
-
-std::string usrOf(const clang::Decl *decl) {
-  llvm::SmallString<128> usr;
-  if (!clang::index::generateUSRForDecl(decl, usr))
-    return std::string(usr);
-  if (const auto *named = llvm::dyn_cast<clang::NamedDecl>(decl))
-    return named->getQualifiedNameAsString();
-  return "";
-}
-
-} // namespace
-
 std::string AnalyzerVisitor::enclosingScope(const clang::Expr *expr) const {
   if (!astContext_)
     return "";
-  // Up the first-parent chain to a stable enclosing function; a call in a
+  // Up the first-parent chain to a stable enclosing function (one
+  // reportScope can name); a call in a
   // namespace-scope initializer takes the outermost variable instead.
   const clang::VarDecl *outerVar = nullptr;
   clang::DynTypedNode node = clang::DynTypedNode::create(*expr);
@@ -419,27 +394,19 @@ std::string AnalyzerVisitor::enclosingScope(const clang::Expr *expr) const {
     node = parents[0];
     if (const auto *fn = node.get<clang::FunctionDecl>()) {
       if (isStableScope(fn))
-        return usrOf(fn);
+        return reportScope(fn);
     } else if (const auto *var = node.get<clang::VarDecl>()) {
       outerVar = var;
     } else if (node.get<clang::TranslationUnitDecl>()) {
       break;
     }
   }
-  return outerVar ? usrOf(outerVar) : "";
+  return outerVar ? reportScope(outerVar) : "";
 }
 
 std::string
 AnalyzerVisitor::enclosingScope(const clang::VarDecl *decl) const {
-  for (const clang::DeclContext *dc = decl->getParentFunctionOrMethod(); dc;
-       dc = llvm::cast<clang::Decl>(dc)->getParentFunctionOrMethod()) {
-    const auto *fn = llvm::dyn_cast<clang::FunctionDecl>(dc);
-    if (fn && isStableScope(fn))
-      return usrOf(fn);
-    if (!fn)
-      break; // a block or captured statement: fall back to the variable
-  }
-  return decl->getParentFunctionOrMethod() ? "" : usrOf(decl);
+  return reportScope(decl);
 }
 
 std::string
@@ -1820,6 +1787,14 @@ runAnalysis(const clang::tooling::CompilationDatabase &compDb,
   std::vector<std::vector<Diagnostic>> perFile(sourceFiles.size());
   const ProbeEvaluator probeEvaluator(index, opts);
 
+  // With only index-only checks enabled the analyzer reports nothing for
+  // any TU, probed or not. A TU replayed from the journal is parsed all
+  // the same: that parse is what sees a changed header.
+  const bool analyzerIsSilent = !everyTuNeedsItsAst && !opts.enableAdlDiag &&
+                                !opts.enableCtadDiag &&
+                                !opts.enableSpecializationDiag;
+  const std::set<std::string> parsedNow(toIndex.begin(), toIndex.end());
+
   std::vector<std::string> toAnalyze;
   size_t replayed2 = 0;
   for (const auto &file : sourceFiles) {
@@ -1836,7 +1811,8 @@ runAnalysis(const clang::tooling::CompilationDatabase &compDb,
     if (ckpt && skipExhausted(CheckCheckpoint::kPhaseAnalyze, file, *st))
       continue;
     const size_t slot = slotFor[file];
-    if (!everyTuNeedsItsAst && !probeEvaluator.needsAnalysis(probes[slot])) {
+    if ((analyzerIsSilent && parsedNow.count(file)) ||
+        (!everyTuNeedsItsAst && !probeEvaluator.needsAnalysis(probes[slot]))) {
       // Journaled as the analyzer's (empty) result, so a resume replays
       // it like any other phase-2 record.
       if (ckpt)

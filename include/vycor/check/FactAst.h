@@ -61,6 +61,16 @@ private:
   llvm::DenseMap<const clang::Decl *, llvm::StringRef> keys_;
 };
 
+// Whether a function's USR survives edits: one of a lambda's call operator
+// or a local class's method is spelled with its location.
+bool isStableScope(const clang::FunctionDecl *fn);
+
+// The identity of the scope a finding is in, for Diagnostic::scope: the USR
+// of the function or namespace-scope variable, or of the nearest stable
+// function around it. Without paths or offsets, unlike FactNames::key: it
+// goes into the finding's fingerprint. "" when there is none.
+std::string reportScope(const clang::Decl *decl);
+
 // Calls `fn` with every function body the TU holds outside system headers,
 // in source order: written functions, the instantiations of templates
 // (not the templates), and lambdas' call operators.
@@ -68,8 +78,15 @@ void forEachFunctionBody(
     clang::ASTContext &context,
     llvm::function_ref<void(const clang::FunctionDecl *)> fn);
 
+// Calls `fn` with every variable outside system headers whose initializer
+// runs outside any function: at namespace scope, or a static data member.
+void forEachGlobalInitializer(
+    clang::ASTContext &context,
+    llvm::function_ref<void(const clang::VarDecl *)> fn);
+
 // Calls `fn` with every statement and expression of a function (its
-// constructor initializers included) before that node's children, in
+// constructor initializers included, and the default member initializers
+// they use) before that node's children, in
 // source order. A lambda's body is its own function and is not entered;
 // its captures are. Unevaluated operands are skipped.
 void forEachStmt(const clang::FunctionDecl *function,

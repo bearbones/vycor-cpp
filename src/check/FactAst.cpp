@@ -61,8 +61,9 @@ namespace {
 class BodyFinder : public clang::RecursiveASTVisitor<BodyFinder> {
 public:
   BodyFinder(const clang::SourceManager &sm,
-             llvm::function_ref<void(const clang::FunctionDecl *)> fn)
-      : sm_(sm), fn_(fn) {}
+             llvm::function_ref<void(const clang::FunctionDecl *)> fn,
+             llvm::function_ref<void(const clang::VarDecl *)> var)
+      : sm_(sm), fn_(fn), var_(var) {}
   bool shouldVisitTemplateInstantiations() const { return true; }
 
   // A subtree of a system header holds no body of the program's own,
@@ -78,13 +79,22 @@ public:
   }
 
   bool VisitFunctionDecl(clang::FunctionDecl *decl) {
-    if (decl->doesThisDeclarationHaveABody() && !decl->isDependentContext())
+    if (fn_ && decl->doesThisDeclarationHaveABody() &&
+        !decl->isDependentContext())
       fn_(decl);
+    return true;
+  }
+  bool VisitVarDecl(clang::VarDecl *decl) {
+    if (var_ && decl->isFileVarDecl() && decl->hasInit() &&
+        !decl->getDeclContext()->isDependentContext() &&
+        !decl->getType()->isDependentType() &&
+        !decl->getInit()->isValueDependent())
+      var_(decl);
     return true;
   }
   bool VisitLambdaExpr(clang::LambdaExpr *lambda) {
     const clang::CXXMethodDecl *op = lambda->getCallOperator();
-    if (op && op->hasBody() && !op->isDependentContext())
+    if (fn_ && op && op->hasBody() && !op->isDependentContext())
       fn_(op);
     return true;
   }
@@ -92,6 +102,7 @@ public:
 private:
   const clang::SourceManager &sm_;
   llvm::function_ref<void(const clang::FunctionDecl *)> fn_;
+  llvm::function_ref<void(const clang::VarDecl *)> var_;
 };
 
 } // namespace
@@ -99,8 +110,44 @@ private:
 void forEachFunctionBody(
     clang::ASTContext &context,
     llvm::function_ref<void(const clang::FunctionDecl *)> fn) {
-  BodyFinder(context.getSourceManager(), fn)
+  BodyFinder(context.getSourceManager(), fn, nullptr)
       .TraverseDecl(context.getTranslationUnitDecl());
+}
+
+void forEachGlobalInitializer(
+    clang::ASTContext &context,
+    llvm::function_ref<void(const clang::VarDecl *)> fn) {
+  BodyFinder(context.getSourceManager(), nullptr, fn)
+      .TraverseDecl(context.getTranslationUnitDecl());
+}
+
+bool isStableScope(const clang::FunctionDecl *fn) {
+  if (fn->getParentFunctionOrMethod())
+    return false;
+  const auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(fn);
+  return !method || !method->getParent()->isLambda();
+}
+
+std::string reportScope(const clang::Decl *decl) {
+  const auto usrOf = [](const clang::NamedDecl *named) -> std::string {
+    llvm::SmallString<128> usr;
+    if (!clang::index::generateUSRForDecl(named, usr))
+      return std::string(usr);
+    return named->getQualifiedNameAsString();
+  };
+  const auto *self = llvm::dyn_cast<clang::FunctionDecl>(decl);
+  if (self ? isStableScope(self) : !decl->getParentFunctionOrMethod())
+    if (const auto *named = llvm::dyn_cast<clang::NamedDecl>(decl))
+      return usrOf(named);
+  for (const clang::DeclContext *dc = decl->getParentFunctionOrMethod(); dc;
+       dc = llvm::cast<clang::Decl>(dc)->getParentFunctionOrMethod()) {
+    const auto *fn = llvm::dyn_cast<clang::FunctionDecl>(dc);
+    if (!fn)
+      break; // a block or captured statement
+    if (isStableScope(fn))
+      return usrOf(fn);
+  }
+  return "";
 }
 
 void forEachStmt(const clang::Stmt *root,
@@ -133,8 +180,13 @@ void forEachStmt(const clang::Stmt *root,
 void forEachStmt(const clang::FunctionDecl *function,
                  llvm::function_ref<void(const clang::Stmt *)> fn) {
   if (const auto *ctor = llvm::dyn_cast<clang::CXXConstructorDecl>(function))
-    for (const clang::CXXCtorInitializer *init : ctor->inits())
-      forEachStmt(init->getInit(), fn);
+    for (const clang::CXXCtorInitializer *init : ctor->inits()) {
+      const clang::Expr *expr = init->getInit();
+      if (const auto *member =
+              llvm::dyn_cast_or_null<clang::CXXDefaultInitExpr>(expr))
+        expr = member->getExpr();
+      forEachStmt(expr, fn);
+    }
   forEachStmt(function->getBody(), fn);
 }
 

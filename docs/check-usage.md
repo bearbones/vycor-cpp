@@ -73,7 +73,8 @@ prints the count. `callback-under-lock` and organization per-TU checks read
 every translation unit in the second phase and bring back the second parse
 for all of them. A file that the compilation database compiles under
 several commands is parsed in both phases whenever a second-phase check is
-enabled; a run of index-only checks has no second phase.
+enabled. With index-only checks alone nothing is parsed twice, except what
+a resumed run restores from its checkpoint.
 For a long run, supply a checkpoint to resume completed work after interruption.
 
 ```sh

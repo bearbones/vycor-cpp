@@ -58,17 +58,17 @@ through a local variable; one copied into a buffer first does not count.
 
 ## What is reported
 
-A call of a wrapper that passes no argument for the format to describe,
-where the format can be something other than literal text. With a fixed
-parameter list that means every parameter after the format is left to its
-default. Literal text is
+A call of a wrapper that writes no argument after the format, where the
+format can be something other than literal text. Parameters left to their
+defaults are not written. Literal text is
 
 - a string literal, a null pointer, `__func__`;
 - either side of `?:` being such, or a local pointer only ever given such;
-- a `const` variable or an element of a global table initialized with
-  literals;
-- the result of a function that returns only literals, in any TU, or of
-  `strerror` and its relatives;
+- a `const` variable, or an element of a global table initialized with
+  literals that no function in the TU writes to;
+- the result of a function that returns only literals, in any TU (for a
+  virtual function, of every overrider too), or of `strerror` and its
+  relatives;
 - a `gettext`-style translation of literal text.
 
 When the format is the caller's own parameter and the caller takes no
@@ -87,6 +87,10 @@ its callers decide, those of a method it overrides included:
 - A call that passes arguments after a format that is not a literal is
   not reported: a format chosen at run time is common and usually comes
   from a table.
+- A function whose last parameter is the format, as in
+  `print(values, count, format)`, formats something else it was given and is
+  not reported.
+- A table that another TU writes to is taken for its initializer.
 - The check does not know where text comes from. A finding whose text
   cannot hold a `%`, such as an algorithm's name, is not exploitable, but
   it is the same mistake and has the same fix.

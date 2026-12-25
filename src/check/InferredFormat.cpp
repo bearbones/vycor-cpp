@@ -23,11 +23,13 @@
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/StringSwitch.h"
 
 #include <algorithm>
+#include <map>
 #include <optional>
 
 namespace vycor {
@@ -40,23 +42,25 @@ namespace {
 //   Forward   str fn, num param
 //               fn passes the parameter to a known format argument, and
 //               hands on arguments of its own (handsOn)
-//   Call      str callee, num param, str calleeName, num extra,
-//             num handsOn, num origin, <origin operand>, str caller,
-//             str callerName, str site, str text
+//   Call      str callee, num param, str calleeName, num passed,
+//             num handsOn, <sources>, str caller, str callerName,
+//             str scope, str site, str text
 //   Literal   str callee, num param, num hasPercent
 //               some call passes a literal (no site: only the fact counts)
 //   Returns   str fn, num literalOnly
 //   Override  str method, str overridden (at any distance)
 //
-// `extra` is the number of arguments a call passes for the format to
-// describe, or kPassesList when the callee takes a va_list. For a callee
-// with a fixed parameter list it is 0 only when every parameter after the
-// format is left to a default and there is one: failure(at, text) for
-// failure(where, format, name = nullptr). A callee without such parameters
-// formats something else the call passed (print(values, count, format)).
-// `handsOn` says that the caller passes on its own argument list, or its own
-// parameters: with its parameter as the format, it is a wrapper if the
-// callee is.
+// <sources> is everything the format can be: num other, num percent (a
+// literal with a conversion), num n, n * num param (of the caller), num m,
+// m * str fn (what the function returns).
+//
+// `passed` is the number of arguments the call writes after the format,
+// or kPassesList when the callee takes a va_list. For a callee with a fixed
+// parameter list whose last parameter is the format it is 1: such a
+// function formats something else the call passed (print(values, count,
+// format)). `handsOn` says that the caller passes on its own argument list,
+// or its own parameters: with its parameter as the format, it is a wrapper
+// if the callee is.
 // ---------------------------------------------------------------------------
 
 enum RecordKind : uint32_t {
@@ -72,25 +76,29 @@ constexpr uint32_t kPassesList = 1u << 20;
 // overrides.
 constexpr uint32_t kMaxOverrideParams = 16;
 
-// Where a character pointer comes from, the least alarming first: an
-// expression with several sources is the last of them.
-enum OriginKind : uint32_t {
-  kOriginLiteral = 0,        // literal text without a conversion
-  kOriginLiteralPercent = 1, // literal text with one
-  kOriginParam = 2,          // the caller's parameter (operand: its index)
-  kOriginReturned = 3,       // a function's result (operand: its key)
-  kOriginOther = 4,
-};
-
+// Everything a character pointer can be. Literal text without a conversion
+// leaves no trace: an empty Origin is a harmless format.
 struct Origin {
-  OriginKind kind = kOriginLiteral;
-  uint32_t param = 0;
-  const clang::FunctionDecl *function = nullptr;
-};
+  bool other = false;   // text from somewhere the check does not follow
+  bool percent = false; // literal text with a conversion
+  llvm::SmallSetVector<uint32_t, 1> params; // the function's own parameters
+  llvm::SmallSetVector<const clang::FunctionDecl *, 1> functions; // results
 
-Origin worse(const Origin &a, const Origin &b) {
-  return b.kind > a.kind ? b : a;
-}
+  static Origin unknown() {
+    Origin out;
+    out.other = true;
+    return out;
+  }
+  [[nodiscard]] bool isLiteral() const {
+    return !other && params.empty() && functions.empty();
+  }
+  void add(const Origin &from) {
+    other = other || from.other;
+    percent = percent || from.percent;
+    params.insert(from.params.begin(), from.params.end());
+    functions.insert(from.functions.begin(), from.functions.end());
+  }
+};
 
 bool isCharPointer(clang::QualType type) {
   if (type.isNull())
@@ -179,6 +187,8 @@ struct ArgumentList {
 ArgumentList argumentList(const clang::ASTContext &context,
                           const clang::FunctionDecl *fn) {
   ArgumentList out;
+  if (!fn)
+    return out;
   out.variadic = fn->isVariadic();
   for (const clang::ParmVarDecl *param : fn->parameters())
     out.list = out.list || isVaList(context, param->getType());
@@ -198,7 +208,13 @@ public:
 
   void run() {
     forEachFunctionBody(context_, [&](const clang::FunctionDecl *fn) {
+      forEachStmt(fn, [&](const clang::Stmt *stmt) { tableWrites(stmt); });
+    });
+    forEachFunctionBody(context_, [&](const clang::FunctionDecl *fn) {
       function(fn);
+    });
+    forEachGlobalInitializer(context_, [&](const clang::VarDecl *var) {
+      global(var);
     });
   }
 
@@ -227,9 +243,9 @@ private:
 
   void function(const clang::FunctionDecl *fn) {
     const llvm::StringRef key = names_.key(fn);
-    if (key.empty() || !functions_.insert(key).second)
+    if (key.empty() || !visited_.insert(key).second)
       return;
-    fn_ = fn;
+    at_ = fn_ = fn;
     collectAssignments();
     if (const auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(fn))
       overrides(key, method);
@@ -237,56 +253,177 @@ private:
     const bool returnsText = isCharPointer(fn->getReturnType());
     Origin returned;
     forEachStmt(fn, [&](const clang::Stmt *stmt) {
-      if (const auto *call = llvm::dyn_cast<clang::CallExpr>(stmt)) {
-        if (llvm::isa<clang::CXXOperatorCallExpr>(call))
-          return;
-        if (const clang::FunctionDecl *callee = calleeOf(call))
-          this->call(callee, {call->getArgs(), call->getNumArgs()},
-                     call->getBeginLoc());
-      } else if (const auto *made =
-                     llvm::dyn_cast<clang::CXXConstructExpr>(stmt)) {
-        this->call(made->getConstructor(),
-                   {made->getArgs(), made->getNumArgs()},
-                   made->getBeginLoc());
-      } else if (const auto *ret = llvm::dyn_cast<clang::ReturnStmt>(stmt)) {
+      calls(stmt);
+      if (const auto *ret = llvm::dyn_cast<clang::ReturnStmt>(stmt))
         if (returnsText && ret->getRetValue())
-          returned = worse(returned, origin(ret->getRetValue()));
-      }
+          returned.add(origin(ret->getRetValue()));
     });
     if (returnsText) {
       out_.num(kReturns);
       out_.str(key);
-      out_.num(returned.kind == kOriginLiteral);
+      out_.num(returned.isLiteral() && !returned.percent);
     }
+  }
+
+  // The initializer of a namespace-scope variable calls functions too.
+  void global(const clang::VarDecl *var) {
+    const llvm::StringRef key = names_.key(var);
+    if (key.empty() || !visited_.insert(key).second)
+      return;
+    at_ = var;
+    fn_ = nullptr;
+    assignments_.clear();
+    escaped_.clear();
+    forEachStmt(var->getInit(), [&](const clang::Stmt *stmt) { calls(stmt); });
+  }
+
+  void calls(const clang::Stmt *stmt) {
+    if (const auto *made = llvm::dyn_cast<clang::CXXConstructExpr>(stmt)) {
+      call(made->getConstructor(), {made->getArgs(), made->getNumArgs()},
+           made->getBeginLoc());
+      return;
+    }
+    const auto *expr = llvm::dyn_cast<clang::CallExpr>(stmt);
+    const clang::FunctionDecl *callee = expr ? calleeOf(expr) : nullptr;
+    if (callee)
+      call(callee, argumentsOf(expr, callee), expr->getBeginLoc());
+  }
+
+  // The arguments, the first of which belongs to the callee's first
+  // parameter: an operator call lists the object before them.
+  static llvm::ArrayRef<const clang::Expr *>
+  argumentsOf(const clang::CallExpr *call, const clang::FunctionDecl *callee) {
+    llvm::ArrayRef<const clang::Expr *> args(call->getArgs(),
+                                             call->getNumArgs());
+    const auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(callee);
+    if (method && !method->isExplicitObjectMemberFunction() &&
+        llvm::isa<clang::CXXOperatorCallExpr>(call) && !args.empty())
+      return args.drop_front();
+    return args;
+  }
+
+  // ---- writes ---------------------------------------------------------
+
+  static bool isWritableReference(clang::QualType type) {
+    return type->isReferenceType() &&
+           !type.getNonReferenceType().isConstQualified();
+  }
+
+  // Calls `fn` with every expression the statement lets be written to:
+  // assigned, its address taken, or bound to a reference that is not
+  // const. `assigned` is the value when it is known.
+  static void
+  forEachWrite(const clang::Stmt *stmt,
+               llvm::function_ref<void(const clang::Expr *target,
+                                       const clang::Expr *assigned)>
+                   fn) {
+    if (const auto *op = llvm::dyn_cast<clang::BinaryOperator>(stmt)) {
+      // p += 1 moves within the text p already has.
+      if (op->getOpcode() == clang::BO_Assign)
+        fn(op->getLHS(), op->getRHS());
+    } else if (const auto *op = llvm::dyn_cast<clang::UnaryOperator>(stmt)) {
+      if (op->getOpcode() == clang::UO_AddrOf)
+        fn(op->getSubExpr(), nullptr);
+    } else if (const auto *decls = llvm::dyn_cast<clang::DeclStmt>(stmt)) {
+      // Not the hidden reference a range-based for binds to its range.
+      for (const clang::Decl *decl : decls->decls())
+        if (const auto *var = llvm::dyn_cast<clang::VarDecl>(decl);
+            var && var->hasInit() && !var->isImplicit() &&
+            isWritableReference(var->getType()))
+          fn(var->getInit(), nullptr);
+    } else if (const auto *made =
+                   llvm::dyn_cast<clang::CXXConstructExpr>(stmt)) {
+      referenceArguments(made->getConstructor(),
+                         {made->getArgs(), made->getNumArgs()}, fn);
+    } else if (const auto *call = llvm::dyn_cast<clang::CallExpr>(stmt)) {
+      if (const clang::FunctionDecl *callee = calleeOf(call))
+        referenceArguments(callee, argumentsOf(call, callee), fn);
+    }
+  }
+
+  static void
+  referenceArguments(const clang::FunctionDecl *callee,
+                     llvm::ArrayRef<const clang::Expr *> args,
+                     llvm::function_ref<void(const clang::Expr *,
+                                             const clang::Expr *)>
+                         fn) {
+    const size_t count = std::min<size_t>(args.size(), callee->getNumParams());
+    for (size_t i = 0; i < count; ++i)
+      if (isWritableReference(callee->getParamDecl(i)->getType()))
+        fn(args[i], nullptr);
+  }
+
+  static const clang::VarDecl *variableIn(const clang::Expr *expr) {
+    const auto *ref =
+        llvm::dyn_cast<clang::DeclRefExpr>(expr->IgnoreParenCasts());
+    return ref ? llvm::dyn_cast<clang::VarDecl>(ref->getDecl()) : nullptr;
+  }
+
+  // The global table an entry such as table[i].text belongs to.
+  static const clang::VarDecl *tableOf(const clang::Expr *expr) {
+    while (true) {
+      expr = stripCasts(expr);
+      if (const auto *member = llvm::dyn_cast<clang::MemberExpr>(expr)) {
+        if (member->isArrow())
+          return nullptr;
+        expr = member->getBase();
+      } else if (const auto *index =
+                     llvm::dyn_cast<clang::ArraySubscriptExpr>(expr)) {
+        expr = index->getBase();
+      } else {
+        break;
+      }
+    }
+    const clang::VarDecl *var = variableIn(expr);
+    return var && var->hasGlobalStorage() ? var : nullptr;
+  }
+
+  void tableWrites(const clang::Stmt *stmt) {
+    forEachWrite(stmt, [&](const clang::Expr *target, const clang::Expr *) {
+      if (const clang::VarDecl *table = tableOf(target))
+        writtenTables_.insert(table->getCanonicalDecl());
+    });
+    // fill(table), where fill takes a const char **.
+    if (const auto *call = llvm::dyn_cast<clang::CallExpr>(stmt))
+      for (const clang::Expr *arg : call->arguments()) {
+        const auto *pointer = arg->getType()->getAs<clang::PointerType>();
+        if (!pointer || pointer->getPointeeType().isConstQualified() ||
+            pointer->getPointeeType()->isAnyCharacterType() ||
+            !arg->IgnoreParenImpCasts()->getType()->isArrayType())
+          continue;
+        if (const clang::VarDecl *table = tableOf(arg))
+          writtenTables_.insert(table->getCanonicalDecl());
+      }
   }
 
   // Every value a local character pointer of the function is given.
   void collectAssignments() {
     assignments_.clear();
     escaped_.clear();
+    const auto escape = [&](const clang::Expr *target, const clang::Expr *) {
+      if (const clang::VarDecl *var = variableIn(target))
+        escaped_.insert(var);
+    };
     forEachStmt(fn_, [&](const clang::Stmt *stmt) {
       if (const auto *decls = llvm::dyn_cast<clang::DeclStmt>(stmt)) {
         for (const clang::Decl *decl : decls->decls())
           if (const auto *var = llvm::dyn_cast<clang::VarDecl>(decl))
             if (var->hasInit() && isCharPointer(var->getType()))
               assignments_[var].push_back(var->getInit());
-      } else if (const auto *op = llvm::dyn_cast<clang::BinaryOperator>(stmt)) {
-        if (!op->isAssignmentOp())
-          return;
-        if (const auto *ref = llvm::dyn_cast<clang::DeclRefExpr>(
-                op->getLHS()->IgnoreParens()))
-          if (const auto *var = llvm::dyn_cast<clang::VarDecl>(ref->getDecl());
-              var && isCharPointer(var->getType()) &&
-              op->getOpcode() == clang::BO_Assign)
-            assignments_[var].push_back(op->getRHS());
-      } else if (const auto *op = llvm::dyn_cast<clang::UnaryOperator>(stmt)) {
-        if (op->getOpcode() != clang::UO_AddrOf)
-          return;
-        if (const auto *ref = llvm::dyn_cast<clang::DeclRefExpr>(
-                op->getSubExpr()->IgnoreParens()))
-          if (const auto *var = llvm::dyn_cast<clang::VarDecl>(ref->getDecl()))
-            escaped_.insert(var);
+      } else if (const auto *lambda = llvm::dyn_cast<clang::LambdaExpr>(stmt)) {
+        // Its body is another function, which may assign what it captured.
+        forEachStmt(lambda->getBody(), [&](const clang::Stmt *inner) {
+          forEachWrite(inner, escape);
+        });
       }
+      forEachWrite(stmt, [&](const clang::Expr *target,
+                             const clang::Expr *assigned) {
+        const clang::VarDecl *var = variableIn(target);
+        if (var && assigned && isCharPointer(var->getType()))
+          assignments_[var].push_back(assigned);
+        else
+          escape(target, nullptr);
+      });
     });
   }
 
@@ -296,7 +433,7 @@ private:
   }
 
   Origin originOf(const clang::Expr *expr, unsigned depth) {
-    const Origin other{kOriginOther, 0, nullptr};
+    const Origin other = Origin::unknown();
     if (!expr || depth > 16)
       return other;
     if (expr->isNullPointerConstant(context_,
@@ -304,18 +441,19 @@ private:
       return {};
     expr = stripCasts(expr);
     if (const auto *text = llvm::dyn_cast<clang::StringLiteral>(expr)) {
-      if (text->getCharByteWidth() != 1)
-        return {};
-      return {hasConversion(text->getString()) ? kOriginLiteralPercent
-                                               : kOriginLiteral,
-              0, nullptr};
+      Origin out;
+      out.percent =
+          text->getCharByteWidth() == 1 && hasConversion(text->getString());
+      return out;
     }
     if (llvm::isa<clang::PredefinedExpr>(expr))
       return {};
     if (const auto *cond =
-            llvm::dyn_cast<clang::AbstractConditionalOperator>(expr))
-      return worse(originOf(cond->getTrueExpr(), depth + 1),
-                   originOf(cond->getFalseExpr(), depth + 1));
+            llvm::dyn_cast<clang::AbstractConditionalOperator>(expr)) {
+      Origin out = originOf(cond->getTrueExpr(), depth + 1);
+      out.add(originOf(cond->getFalseExpr(), depth + 1));
+      return out;
+    }
     if (const auto *op = llvm::dyn_cast<clang::BinaryOperator>(expr)) {
       if (op->getOpcode() == clang::BO_Comma ||
           op->getOpcode() == clang::BO_Assign)
@@ -338,27 +476,31 @@ private:
       if (names_.inSystemHeader(callee->getLocation()) ||
           !isCharPointer(callee->getReturnType()))
         return other;
-      return {kOriginReturned, 0, callee};
+      Origin out;
+      out.functions.insert(callee);
+      return out;
     }
     if (const auto *ref = llvm::dyn_cast<clang::DeclRefExpr>(expr)) {
       const auto *var = llvm::dyn_cast<clang::VarDecl>(ref->getDecl());
       return var ? originOfVariable(var, depth) : other;
     }
     if (llvm::isa<clang::MemberExpr, clang::ArraySubscriptExpr>(expr))
-      return originOfTable(expr);
+      return originOfEntry(expr, depth);
     return other;
   }
 
   Origin originOfVariable(const clang::VarDecl *var, unsigned depth) {
-    const Origin other{kOriginOther, 0, nullptr};
+    const Origin other = Origin::unknown();
     if (escaped_.contains(var))
       return other;
     if (const auto *param = llvm::dyn_cast<clang::ParmVarDecl>(var)) {
-      if (param->getDeclContext() != fn_)
+      if (!fn_ || param->getDeclContext() != fn_)
         return other;
       // The parameter's own value, and what the function may put in it.
-      Origin out{kOriginParam, param->getFunctionScopeIndex(), nullptr};
-      return assigned(param, out, depth);
+      Origin out;
+      out.params.insert(param->getFunctionScopeIndex());
+      out.add(assigned(param, depth));
+      return out;
     }
     if (var->getType()->isArrayType() || var->getType().isConstQualified()) {
       // char text[] = "..." may be written to; const char text[] may not.
@@ -369,59 +511,57 @@ private:
           context_.getBaseElementType(var->getType()).isConstQualified();
       return init && fixed ? originOf(init, depth + 1) : other;
     }
-    if (var->isLocalVarDecl() && !var->isStaticLocal() &&
-        var->getDeclContext() == fn_)
-      return assignments_.count(var) ? assigned(var, {}, depth) : other;
+    if (fn_ && var->isLocalVarDecl() && !var->isStaticLocal() &&
+        var->getDeclContext() == fn_ && assignments_.count(var))
+      return assigned(var, depth);
     return other;
   }
 
-  Origin assigned(const clang::VarDecl *var, Origin out, unsigned depth) {
+  Origin assigned(const clang::VarDecl *var, unsigned depth) {
+    Origin out;
     if (!visiting_.insert(var).second)
       return out; // p = p + 1: no new source
     auto it = assignments_.find(var);
     if (it != assignments_.end())
       for (const clang::Expr *value : it->second)
-        out = worse(out, originOf(value, depth + 1));
+        out.add(originOf(value, depth + 1));
     visiting_.erase(var);
     return out;
   }
 
-  // An element of a table of the program's own whose initializer holds
-  // only literals: names[i], table[i].text.
-  Origin originOfTable(const clang::Expr *expr) {
-    const Origin other{kOriginOther, 0, nullptr};
-    while (true) {
-      expr = stripCasts(expr);
-      if (const auto *member = llvm::dyn_cast<clang::MemberExpr>(expr)) {
-        if (member->isArrow())
-          return other;
-        expr = member->getBase();
-      } else if (const auto *index =
-                     llvm::dyn_cast<clang::ArraySubscriptExpr>(expr)) {
-        expr = index->getBase();
-      } else {
-        break;
-      }
-    }
-    const auto *ref = llvm::dyn_cast<clang::DeclRefExpr>(expr);
-    const auto *var =
-        ref ? llvm::dyn_cast<clang::VarDecl>(ref->getDecl()) : nullptr;
-    if (!var || !var->hasGlobalStorage())
+  // An entry of a global table, names[i] or table[i].text: any text the
+  // table's initializer holds, unless this TU writes to the table.
+  Origin originOfEntry(const clang::Expr *expr, unsigned depth) {
+    const Origin other = Origin::unknown();
+    const clang::VarDecl *var = tableOf(expr);
+    if (!var || (!expr->getType().isConstQualified() &&
+                 (writtenTables_.contains(var->getCanonicalDecl()) ||
+                  expr->getType()->isArrayType())))
       return other;
     const clang::VarDecl *definition = nullptr;
     const clang::Expr *init = var->getAnyInitializer(definition);
-    if (!init || !llvm::isa<clang::InitListExpr>(init->IgnoreImplicit()))
+    const auto *list =
+        init ? llvm::dyn_cast<clang::InitListExpr>(init->IgnoreImplicit())
+             : nullptr;
+    if (!list)
       return other;
     Origin out;
-    forEachStmt(init, [&](const clang::Stmt *stmt) {
-      if (const auto *text = llvm::dyn_cast<clang::StringLiteral>(stmt)) {
-        if (text->getCharByteWidth() == 1 && hasConversion(text->getString()))
-          out = worse(out, {kOriginLiteralPercent, 0, nullptr});
-      } else if (const auto *ref = llvm::dyn_cast<clang::DeclRefExpr>(stmt)) {
-        if (isCharPointer(ref->getType()))
-          out = other;
+    llvm::SmallVector<const clang::InitListExpr *, 8> lists{list};
+    while (!lists.empty()) {
+      const clang::InitListExpr *next = lists.pop_back_val();
+      if (const clang::InitListExpr *semantic = next->getSemanticForm())
+        next = semantic;
+      for (const clang::Expr *entry : next->inits()) {
+        const clang::Expr *value = entry->IgnoreImplicit();
+        if (const auto *inner = llvm::dyn_cast<clang::InitListExpr>(value))
+          lists.push_back(inner);
+        else if (isCharPointer(entry->getType()) ||
+                 llvm::isa<clang::StringLiteral>(value))
+          out.add(originOf(entry, depth + 1));
+        else if (entry->getType()->isRecordType())
+          return other; // built by a constructor or copied
       }
-    });
+    }
     return out;
   }
 
@@ -434,11 +574,10 @@ private:
           !(argumentList(context_, fn_) ||
             passesOwnParameter(args.drop_front(*known + 1))))
         return;
-      const Origin from = origin(args[*known]);
-      if (from.kind == kOriginParam) {
+      for (uint32_t param : origin(args[*known]).params) {
         out_.num(kForward);
         out_.str(names_.key(fn_));
-        out_.num(from.param);
+        out_.num(param);
       }
       return;
     }
@@ -449,57 +588,58 @@ private:
     const llvm::StringRef key = names_.key(callee);
     if (key.empty())
       return;
+    // Does the call hand arguments to the callee's list, and does the
+    // caller have a list to hand on? An instantiation with an empty pack
+    // hands on nothing, and is what the template is all the same.
     const ArgumentList list = argumentList(context_, callee);
-    uint32_t extra = 0;
-    if (list.variadic)
-      extra = static_cast<uint32_t>(
-          args.size() - std::min<size_t>(args.size(), callee->getNumParams()));
-    else if (list.pack)
-      extra = callee->getNumParams() - *list.pack;
-    else if (list.list)
-      extra = kPassesList;
-    // An instantiation with an empty pack passes nothing and hands on all.
     const ArgumentList own = argumentList(context_, fn_);
-    const bool handsOnList = own && (extra != 0 || own.pack);
+    const bool handsOnList =
+        own && (own.pack || list.list ||
+                (list.variadic && args.size() > callee->getNumParams()) ||
+                (list.pack && callee->getNumParams() > *list.pack));
     const size_t count = std::min<size_t>(args.size(), callee->getNumParams());
     for (unsigned i = 0; i < count; ++i) {
       if (!isCharPointer(callee->getParamDecl(i)->getType()))
         continue;
       const Origin from = origin(args[i]);
-      uint32_t passed = extra;
-      if (!list)
-        passed = i + 1 == count ||
-                 !llvm::all_of(args.drop_front(i + 1),
-                               [](const clang::Expr *later) {
-                                 return llvm::isa<clang::CXXDefaultArgExpr>(
-                                     later);
-                               });
-      if (from.kind <= kOriginLiteralPercent) {
-        const bool percent = from.kind == kOriginLiteralPercent;
+      if (from.isLiteral()) {
         if (literals_
-                .insert((key + "|" + llvm::Twine(2 * i + percent)).str())
+                .insert((key + "|" + llvm::Twine(2 * i + from.percent)).str())
                 .second) {
           out_.num(kLiteral);
           out_.str(key);
           out_.num(i);
-          out_.num(percent);
+          out_.num(from.percent);
         }
         continue;
       }
+      const llvm::ArrayRef<const clang::Expr *> later = args.drop_front(i + 1);
+      uint32_t passed = static_cast<uint32_t>(
+          llvm::count_if(later, [](const clang::Expr *arg) {
+            return !llvm::isa<clang::CXXDefaultArgExpr>(arg);
+          }));
+      if (list.list)
+        passed = kPassesList;
+      else if (!list && i + 1 == callee->getNumParams())
+        passed = 1;
       out_.num(kCall);
       out_.str(key);
       out_.num(i);
       out_.str(callee->getQualifiedNameAsString());
       out_.num(passed);
-      out_.num(handsOnList || (from.kind == kOriginParam &&
-                               passesOwnParameter(args.drop_front(i + 1))));
-      out_.num(from.kind);
-      if (from.kind == kOriginParam)
-        out_.num(from.param);
-      else if (from.kind == kOriginReturned)
-        out_.str(names_.key(from.function));
-      out_.str(names_.key(fn_));
-      out_.str(fn_->getQualifiedNameAsString());
+      out_.num(handsOnList ||
+               (!from.params.empty() && passesOwnParameter(later)));
+      out_.num(from.other);
+      out_.num(from.percent);
+      out_.num(from.params.size());
+      for (uint32_t param : from.params)
+        out_.num(param);
+      out_.num(from.functions.size());
+      for (const clang::FunctionDecl *function : from.functions)
+        out_.str(names_.key(function));
+      out_.str(names_.key(at_));
+      out_.str(at_->getQualifiedNameAsString());
+      out_.str(reportScope(at_));
       out_.str(names_.at(loc));
       out_.str(textOf(args[i]));
     }
@@ -535,11 +675,15 @@ private:
   clang::ASTContext &context_;
   FactNames names_;
   FactWriter &out_;
+  // What is being read: a function, or a namespace-scope variable, for
+  // which fn_ is null.
+  const clang::NamedDecl *at_ = nullptr;
   const clang::FunctionDecl *fn_ = nullptr;
   Assignments assignments_;
   llvm::DenseSet<const clang::VarDecl *> escaped_;
   llvm::DenseSet<const clang::VarDecl *> visiting_;
-  llvm::StringSet<> functions_;
+  llvm::DenseSet<const clang::VarDecl *> writtenTables_;
+  llvm::StringSet<> visited_;
   llvm::StringSet<> literals_;
 };
 
@@ -549,14 +693,15 @@ private:
 
 struct CallFact {
   uint32_t callee; // slot: a parameter of a function
-  uint32_t caller; // the caller's parameter's slot, when origin is Param
-  uint32_t extra;
+  uint32_t passed;
   bool handsOn;
-  OriginKind origin;
-  llvm::StringRef returned; // Returned: the function
+  bool other;
+  bool percent;
+  llvm::SmallVector<uint32_t, 1> params; // slots: the caller's parameters
+  llvm::SmallVector<llvm::StringRef, 1> functions;
   llvm::StringRef calleeName;
-  llvm::StringRef callerKey;
   llvm::StringRef callerName;
+  llvm::StringRef scope;
   llvm::StringRef site;
   llvm::StringRef text;
 };
@@ -573,7 +718,7 @@ public:
     linkOverrides();
     inferWrappers();
     for (const CallFact &call : calls_)
-      if (call.extra == 0 && slots_[call.callee].wrapper)
+      if (call.passed == 0 && slots_[call.callee].wrapper)
         report(call, diagnostics);
   }
 
@@ -604,54 +749,31 @@ private:
       switch (in.u32()) {
       case kForward: {
         const llvm::StringRef fn = in.str();
-        slots_[slot(fn, in.u32())].wrapper = true;
+        const uint32_t param = in.u32();
+        if (in.ok())
+          slots_[slot(fn, param)].wrapper = true;
         break;
       }
-      case kCall: {
-        CallFact call;
-        const llvm::StringRef callee = in.str();
-        call.callee = slot(callee, in.u32());
-        call.calleeName = in.str();
-        call.extra = in.u32();
-        call.handsOn = in.num() != 0;
-        const uint32_t origin = in.u32();
-        call.origin = static_cast<OriginKind>(
-            std::min<uint32_t>(origin, kOriginOther));
-        uint32_t param = 0;
-        if (call.origin == kOriginParam)
-          param = in.u32();
-        else if (call.origin == kOriginReturned)
-          call.returned = in.str();
-        call.callerKey = in.str();
-        call.callerName = in.str();
-        call.site = in.str();
-        call.text = in.str();
-        call.caller =
-            call.origin == kOriginParam ? slot(call.callerKey, param) : 0;
-        if (!in.ok())
+      case kCall:
+        if (!readCall(in))
           return;
-        // A header's calls are seen by every TU that includes it.
-        if (seen_
-                .insert((call.site + "#" + llvm::Twine(call.callee) + "#" +
-                         call.callerKey)
-                            .str())
-                .second) {
-          slots_[call.callee].calls.push_back(
-              static_cast<uint32_t>(calls_.size()));
-          calls_.push_back(call);
-        }
         break;
-      }
       case kLiteral: {
         const llvm::StringRef callee = in.str();
-        Slot &s = slots_[slot(callee, in.u32())];
+        const uint32_t param = in.u32();
+        const bool percent = in.num() != 0;
+        if (!in.ok())
+          return;
+        Slot &s = slots_[slot(callee, param)];
         s.literalText = true;
-        s.literalPercent = in.num() != 0 || s.literalPercent;
+        s.literalPercent = percent || s.literalPercent;
         break;
       }
       case kReturns: {
         const llvm::StringRef fn = in.str();
         const bool literalOnly = in.num() != 0;
+        if (!in.ok())
+          return;
         auto [it, added] = returnsLiteral_.try_emplace(fn, literalOnly);
         if (!added)
           it->second = it->second && literalOnly;
@@ -659,7 +781,9 @@ private:
       }
       case kOverride: {
         const llvm::StringRef method = in.str();
-        overrides_.emplace_back(method, in.str());
+        const llvm::StringRef base = in.str();
+        if (in.ok())
+          overrides_.emplace_back(method, base);
         break;
       }
       default:
@@ -668,17 +792,75 @@ private:
     }
   }
 
-  // A call whose text a function returns that returns only literals passes
-  // a literal.
+  bool readCall(FactReader &in) {
+    CallFact call;
+    const llvm::StringRef callee = in.str();
+    const uint32_t param = in.u32();
+    call.calleeName = in.str();
+    call.passed = in.u32();
+    call.handsOn = in.num() != 0;
+    call.other = in.num() != 0;
+    call.percent = in.num() != 0;
+    llvm::SmallVector<uint32_t, 1> params;
+    for (uint64_t n = in.num(); n > 0 && in.ok(); --n)
+      params.push_back(in.u32());
+    for (uint64_t n = in.num(); n > 0 && in.ok(); --n)
+      call.functions.push_back(in.str());
+    const llvm::StringRef caller = in.str();
+    call.callerName = in.str();
+    call.scope = in.str();
+    call.site = in.str();
+    call.text = in.str();
+    if (!in.ok())
+      return false;
+    call.callee = slot(callee, param);
+    std::string identity =
+        (caller + "|" + call.site + "|" + llvm::Twine(call.callee) + "|" +
+         llvm::Twine(call.passed) + "|" + llvm::Twine(int(call.other)) +
+         llvm::Twine(int(call.percent)) + llvm::Twine(int(call.handsOn)) +
+         "|" + call.text)
+            .str();
+    for (uint32_t own : params) {
+      call.params.push_back(slot(caller, own));
+      identity += "|" + std::to_string(own);
+    }
+    for (llvm::StringRef function : call.functions)
+      identity += "|" + function.str();
+    // A header's calls are seen by every TU that includes it. Two calls
+    // one macro makes have the same site.
+    if (seen_.insert(identity).second) {
+      slots_[call.callee].calls.push_back(
+          static_cast<uint32_t>(calls_.size()));
+      calls_.push_back(std::move(call));
+    }
+    return true;
+  }
+
+  // Replaces the functions a call's text comes from by what they return. A
+  // virtual function returns what any of its overriders does.
   void settleReturns() {
+    std::map<llvm::StringRef, bool> results; // of an overridden method
+    for (const auto &[method, base] : overrides_)
+      if (auto it = returnsLiteral_.find(method); it != returnsLiteral_.end()) {
+        auto [at, added] = results.try_emplace(base, it->second);
+        at->second = at->second && it->second;
+      }
+    const auto returnsLiteral = [&](llvm::StringRef fn) {
+      auto own = returnsLiteral_.find(fn);
+      auto overriders = results.find(fn);
+      const bool known =
+          own != returnsLiteral_.end() || overriders != results.end();
+      return known && (own == returnsLiteral_.end() || own->second) &&
+             (overriders == results.end() || overriders->second);
+    };
     for (CallFact &call : calls_) {
-      if (call.origin != kOriginReturned)
-        continue;
-      auto it = returnsLiteral_.find(call.returned);
-      call.origin = it != returnsLiteral_.end() && it->second ? kOriginLiteral
-                                                              : kOriginOther;
-      if (call.origin == kOriginLiteral)
-        slots_[call.callee].literalText = true;
+      if (!llvm::all_of(call.functions, returnsLiteral))
+        call.other = true;
+      if (!call.other && call.params.empty()) {
+        Slot &s = slots_[call.callee];
+        s.literalText = true;
+        s.literalPercent = s.literalPercent || call.percent;
+      }
     }
   }
 
@@ -705,11 +887,11 @@ private:
     while (changed) {
       changed = false;
       for (const CallFact &call : calls_)
-        if (call.origin == kOriginParam && slots_[call.callee].wrapper &&
-            !slots_[call.caller].wrapper && call.handsOn) {
-          slots_[call.caller].wrapper = true;
-          changed = true;
-        }
+        if (call.handsOn && slots_[call.callee].wrapper)
+          for (uint32_t param : call.params) {
+            changed = changed || !slots_[param].wrapper;
+            slots_[param].wrapper = true;
+          }
       for (const Slot &s : slots_)
         if (s.wrapper)
           for (uint32_t base : s.overrides) {
@@ -726,24 +908,26 @@ private:
     bool literal = false;
   };
 
-  Incoming incoming(uint32_t start) const {
+  Incoming incoming(llvm::ArrayRef<uint32_t> params) const {
     Incoming out;
-    llvm::DenseSet<uint32_t> visited{start};
-    llvm::SmallVector<uint32_t, 8> work{start};
+    llvm::DenseSet<uint32_t> visited(params.begin(), params.end());
+    llvm::SmallVector<uint32_t, 8> work(params.begin(), params.end());
+    const auto follow = [&](llvm::ArrayRef<uint32_t> slots) {
+      for (uint32_t slot : slots)
+        if (visited.insert(slot).second)
+          work.push_back(slot);
+    };
     while (!work.empty()) {
       const Slot &s = slots_[work.pop_back_val()];
-      for (uint32_t base : s.overrides)
-        if (visited.insert(base).second)
-          work.push_back(base);
+      follow(s.overrides);
       out.literal = out.literal || s.literalText;
       out.percent = out.percent || s.literalPercent;
       for (uint32_t id : s.calls) {
         const CallFact &call = calls_[id];
-        if (call.origin == kOriginOther &&
-            (!out.text || call.site < out.text->site))
+        if (call.other && (!out.text || call.site < out.text->site))
           out.text = &call;
-        if (call.origin == kOriginParam && visited.insert(call.caller).second)
-          work.push_back(call.caller);
+        out.percent = out.percent || call.percent;
+        follow(call.params);
       }
     }
     return out;
@@ -752,30 +936,29 @@ private:
   void report(const CallFact &call, std::vector<Diagnostic> &diagnostics) {
     Diagnostic diag;
     std::string why;
-    if (call.origin == kOriginParam) {
+    if (!call.other) {
       // The caller hands its own parameter on. When it takes an argument
       // list itself, its callers' formats are its callers' business.
-      if (slots_[call.caller].wrapper)
+      llvm::SmallVector<uint32_t, 1> params;
+      for (uint32_t param : call.params)
+        if (!slots_[param].wrapper)
+          params.push_back(param);
+      if (params.empty())
         return;
-      const Incoming from = incoming(call.caller);
+      const Incoming from = incoming(params);
+      why = " " + quoted(call.text) + " is a parameter of " +
+            call.callerName.str();
       if (from.text)
-        why = " '" + call.text.str() + "' is a parameter of " +
-              call.callerName.str() + ", and " + from.text->callerName.str() +
-              " passes it " + quoted(from.text->text) + " at " +
-              from.text->site.str() + ".";
+        why += ", and " + from.text->callerName.str() + " passes it " +
+               quoted(from.text->text) + " at " + from.text->site.str() + ".";
       else if (from.percent)
-        why = " '" + call.text.str() + "' is a parameter of " +
-              call.callerName.str() +
-              ", and a caller passes it a literal that holds a '%'.";
+        why += ", and a caller passes it a literal that holds a '%'.";
       else if (from.literal)
         return; // every caller passes plain literal text
       else {
-        why = " '" + call.text.str() + "' is a parameter of " +
-              call.callerName.str() + ", which nothing indexed calls.";
+        why += ", which nothing indexed calls.";
         diag.note = true;
       }
-    } else if (call.origin != kOriginOther) {
-      return;
     }
     diag.callLocation = call.site.str();
     diag.message =
@@ -789,7 +972,7 @@ private:
         "\"%s\" and the text, and declare " +
         call.calleeName.str() + " with __attribute__((format)).";
     diag.entities = {call.calleeName.str(), call.text.str()};
-    diag.scope = call.callerKey.str();
+    diag.scope = call.scope.str();
     diagnostics.push_back(std::move(diag));
   }
 

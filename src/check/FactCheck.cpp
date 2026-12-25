@@ -89,6 +89,8 @@ uint64_t FactReader::num() {
     if (pos_ >= bytes_.size())
       break;
     const auto byte = static_cast<unsigned char>(bytes_[pos_++]);
+    if (shift == 63 && byte > 1)
+      break; // more than 64 bits
     value |= static_cast<uint64_t>(byte & 0x7f) << shift;
     if (!(byte & 0x80))
       return value;

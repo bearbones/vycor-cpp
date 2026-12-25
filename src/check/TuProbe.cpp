@@ -260,11 +260,6 @@ bool ProbeEvaluator::callNeedsAnalysis(const TuProbe &probe,
 }
 
 bool ProbeEvaluator::needsAnalysis(const TuProbe &probe) const {
-  // Only index-only checks run: the analyzer has nothing to report for any
-  // TU, probed or not.
-  if (!opts_.enableAdlDiag && !opts_.enableCtadDiag &&
-      !opts_.enableSpecializationDiag)
-    return false;
   if (!probe.collected)
     return true;
   assert(std::is_sorted(probe.instantiations.begin(),
