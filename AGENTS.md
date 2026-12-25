@@ -303,6 +303,14 @@ Enabling one turns the `--checkpoint` journal off. Tests:
   on as the format is judged by the callers, an overridden method's
   included. Annotated callees are the compiler's to check and are skipped.
   Reference: `docs/checks/inferred-format-string.md`.
+- `void-context-type-mismatch` (`check/VoidContext.cpp`): an object whose
+  type is known goes through a `void *` to a function that casts it to an
+  unrelated record. The pairs come from direct calls, from registrars whose
+  own body (or a table of library ones) shows which parameter of the
+  function gets the context, and from members stored together and called
+  together. A parameter cast to several types, or to one another parameter
+  decides, has no contract. Types that share an address or a first member
+  agree. Reference: `docs/checks/void-context-type-mismatch.md`.
 
 ### `morph` — AST-Based Transformations
 

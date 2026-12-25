@@ -881,3 +881,178 @@ TEST_CASE("inferred-format-string: the checkpoint journal is not used",
   CHECK_FALSE(llvm::sys::fs::exists(journal));
   CHECK(lines(fixture.run("inferred-format-string", journal)) == expected);
 }
+
+
+// ---------------------------------------------------------------------------
+// void-context-type-mismatch
+// ---------------------------------------------------------------------------
+
+namespace {
+std::vector<Diagnostic> contexts(const std::map<std::string, std::string> &f) {
+  return FactFixture(f).run("void-context-type-mismatch");
+}
+} // namespace
+
+TEST_CASE("void-context: a registrar's own code pairs function and context",
+          "[check][void-context]") {
+  // Stores both, relays to a function that stores both, calls directly.
+  const auto found = contexts({{"api.h", R"cpp(#pragma once
+struct A { int a; };
+struct B { long b; };
+void on_event(int, void *context);
+void store(void *first, void (*fn)(int, void *), void *context);
+void relay(void (*fn)(int, void *), void *context);
+void call_now(void (*fn)(int, void *), void *context);
+void forget(void (*fn)(int, void *), void *context);
+)cpp"},
+                              {"api.cpp", R"cpp(#include "api.h"
+struct Slot { void *other; void (*fn)(int, void *); void *context; };
+Slot slot;
+void store(void *first, void (*fn)(int, void *), void *context) {
+  slot.other = first;
+  slot.fn = fn;
+  slot.context = context;
+}
+void relay(void (*fn)(int, void *), void *context) { store(0, fn, context); }
+void call_now(void (*fn)(int, void *), void *context) { fn(1, context); }
+void fire() {
+  auto fn = slot.fn;
+  void *context = slot.context;
+  fn(2, context);
+}
+void on_event(int, void *context) { static_cast<A *>(context)->a = 1; }
+)cpp"},
+                              {"use.cpp", R"cpp(#include "api.h"
+void f(A *a, B *b) {
+  store(b, on_event, a);
+  store(a, on_event, b);
+  relay(on_event, b);
+  call_now(on_event, b);
+  relay(&on_event, a);
+  forget(on_event, b);
+  relay([](int, void *p) { static_cast<A *>(p)->a = 2; }, b);
+}
+)cpp"}});
+  CHECK(lines(found) ==
+        Lines{"use.cpp:4", "use.cpp:5", "use.cpp:6", "use.cpp:9"});
+}
+
+TEST_CASE("void-context: types that share an address agree",
+          "[check][void-context]") {
+  const auto found = contexts({{"use.cpp", R"cpp(
+struct Header { int id; };
+struct Derived;
+struct Expected { Header header; long value; };
+struct Outer { Expected first; int more; };
+struct Other { long x; };
+struct Second { int y; };
+struct Many : Second, Other { int z; };
+struct Child : Expected {};
+union Either { Second second; Expected expected; };
+struct Raw { unsigned char bytes[64]; };
+struct Peer { Header header; char tail; };
+struct Opaque;
+struct Named { char name[8]; long rest[4]; };
+struct Marked { unsigned char group_begin[0]; long first; };
+void takes(void *p) { static_cast<Expected *>(p)->value = 1; }
+void takes_other(void *p) { static_cast<Other *>(p)->x = 1; }
+void takes_header(void *p) { static_cast<Header *>(p)->id = 1; }
+void takes_first(void *p) { (static_cast<Header *>(p) - 1)->id = 1; }
+void takes_either(void *p, bool b) {
+  if (b) static_cast<Other *>(p)->x = 1;
+  else static_cast<Second *>(p)->y = 1;
+}
+void calls(Outer *outer, Child *child, Either *either, Raw *raw, Peer *peer,
+           Opaque *opaque, Expected *expected, Many *many, Second *second,
+           Second **seconds) {
+  takes(outer); takes(child); takes(either); takes(raw); takes(peer);
+  takes(opaque); takes(expected); takes(nullptr);
+  takes_header(outer);
+  takes_first(second);
+  takes_either(expected, true);
+  takes(second);
+  takes_other(many);
+  takes_other(static_cast<Other *>(many));
+  takes(seconds);
+}
+void more(Named *named, Marked *marked) { takes(named); takes(marked); }
+)cpp"}});
+  // Second and Expected share nothing; Other is not at Many's start.
+  CHECK(lines(found) == Lines{"use.cpp:32", "use.cpp:33", "use.cpp:35",
+                              "use.cpp:37", "use.cpp:37"});
+}
+
+TEST_CASE("void-context: C callbacks, initializers and qsort",
+          "[check][void-context]") {
+  const auto found = contexts({{"use.c", R"cpp(#include <stdlib.h>
+struct item { int key; };
+struct list { long n; struct item *items; };
+struct ops { void (*run)(void *); void *context; };
+static void run_item(void *p) { struct item *i = p; i->key++; }
+static void go(struct ops *o) { o->run(o->context); }
+static struct item one;
+static struct list all;
+static struct ops good = {run_item, &one};
+static struct ops bad = {.context = &all, .run = run_item};
+static int by_key(const void *a, const void *b) {
+  const struct item *x = a, *y = b;
+  return x->key - y->key;
+}
+void f(struct list *l) {
+  struct item *copies[4];
+  qsort(l->items, 4, sizeof(struct item), by_key);
+  qsort(copies, 4, sizeof(struct item *), by_key);
+  go(&good); go(&bad);
+}
+)cpp"}});
+  CHECK(lines(found) == Lines{"use.c:10", "use.c:18"});
+}
+
+TEST_CASE("void-context: a cast another parameter decides is no contract",
+          "[check][void-context]") {
+  const auto found = contexts({{"use.cpp", R"cpp(
+struct A { int a; };
+struct B { long b; };
+void tagged(int kind, void *p) {
+  if (kind == 1) static_cast<A *>(p)->a = 1;
+}
+void early(int kind, void *p) {
+  if (kind != 1) return;
+  static_cast<A *>(p)->a = 1;
+}
+void relayed(int kind, void *p) {
+  if (kind == 1) early(1, p);
+}
+void checked(int kind, void *p) {
+  if (!p) return;
+  static_cast<A *>(p)->a = kind;
+}
+void changed(void *p, B *b) {
+  p = b;
+  static_cast<B *>(p)->b = 1;
+}
+void f(A *a, B *b) {
+  tagged(2, b);
+  early(2, b);
+  relayed(2, b);
+  checked(2, b);
+  changed(a, b);
+}
+int at_start = (checked(1, new B), 0);
+)cpp"}});
+  CHECK(lines(found) == Lines{"use.cpp:26", "use.cpp:29"});
+}
+
+TEST_CASE("void-context: the scope of a finding has no path",
+          "[check][void-context]") {
+  const auto found = contexts({{"use.c", R"cpp(
+struct a { int a; };
+struct b { long b; };
+static void takes(void *p) { struct a *a = p; a->a = 1; }
+static void hidden(struct b *b) { takes(b); }
+void f(struct b *b) { hidden(b); }
+)cpp"}});
+  REQUIRE(found.size() == 1);
+  CHECK_FALSE(found[0].scope.empty());
+  CHECK(found[0].scope.find('/') == std::string::npos);
+}

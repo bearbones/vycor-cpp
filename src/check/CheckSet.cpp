@@ -140,6 +140,11 @@ const std::vector<CheckInfo> &builtinChecks() {
        "that has no format attribute, inferred across TUs",
        /*defaultOn=*/false,
        {}},
+      {"void-context-type-mismatch",
+       "An object passed through a void pointer to a function that casts it "
+       "to an unrelated type, across TUs",
+       /*defaultOn=*/false,
+       {}},
   };
   return checks;
 }

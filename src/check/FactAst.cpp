@@ -232,6 +232,68 @@ const clang::FunctionDecl *calleeOf(const clang::CallExpr *call) {
   return ref ? llvm::dyn_cast<clang::FunctionDecl>(ref->getDecl()) : nullptr;
 }
 
+llvm::ArrayRef<const clang::Expr *>
+argumentsOf(const clang::CallExpr *call, const clang::FunctionDecl *callee) {
+  llvm::ArrayRef<const clang::Expr *> args(call->getArgs(),
+                                           call->getNumArgs());
+  const auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(callee);
+  if (method && !method->isExplicitObjectMemberFunction() &&
+      llvm::isa<clang::CXXOperatorCallExpr>(call) && !args.empty())
+    return args.drop_front();
+  return args;
+}
+
+static bool isWritableReference(clang::QualType type) {
+  return type->isReferenceType() &&
+         !type.getNonReferenceType().isConstQualified();
+}
+
+static void
+referenceArguments(const clang::FunctionDecl *callee,
+                   llvm::ArrayRef<const clang::Expr *> args,
+                   llvm::function_ref<void(const clang::Expr *,
+                                           const clang::Expr *)>
+                       fn) {
+  const size_t count = std::min<size_t>(args.size(), callee->getNumParams());
+  for (size_t i = 0; i < count; ++i)
+    if (isWritableReference(callee->getParamDecl(i)->getType()))
+      fn(args[i], nullptr);
+}
+
+void
+forEachWrite(const clang::Stmt *stmt,
+             llvm::function_ref<void(const clang::Expr *target,
+                                     const clang::Expr *assigned)>
+                 fn) {
+  if (const auto *op = llvm::dyn_cast<clang::BinaryOperator>(stmt)) {
+    if (op->getOpcode() == clang::BO_Assign)
+      fn(op->getLHS(), op->getRHS());
+  } else if (const auto *op = llvm::dyn_cast<clang::UnaryOperator>(stmt)) {
+    if (op->getOpcode() == clang::UO_AddrOf)
+      fn(op->getSubExpr(), nullptr);
+  } else if (const auto *decls = llvm::dyn_cast<clang::DeclStmt>(stmt)) {
+    // Not the hidden reference a range-based for binds to its range.
+    for (const clang::Decl *decl : decls->decls())
+      if (const auto *var = llvm::dyn_cast<clang::VarDecl>(decl);
+          var && var->hasInit() && !var->isImplicit() &&
+          isWritableReference(var->getType()))
+        fn(var->getInit(), nullptr);
+  } else if (const auto *made =
+                 llvm::dyn_cast<clang::CXXConstructExpr>(stmt)) {
+    referenceArguments(made->getConstructor(),
+                       {made->getArgs(), made->getNumArgs()}, fn);
+  } else if (const auto *call = llvm::dyn_cast<clang::CallExpr>(stmt)) {
+    if (const clang::FunctionDecl *callee = calleeOf(call))
+      referenceArguments(callee, argumentsOf(call, callee), fn);
+  }
+}
+
+const clang::VarDecl *variableIn(const clang::Expr *expr) {
+  const auto *ref =
+      llvm::dyn_cast<clang::DeclRefExpr>(expr->IgnoreParenCasts());
+  return ref ? llvm::dyn_cast<clang::VarDecl>(ref->getDecl()) : nullptr;
+}
+
 const clang::Expr *stripCasts(const clang::Expr *expr) {
   while (expr) {
     const clang::Expr *next = expr->IgnoreParenCasts();

@@ -20,6 +20,7 @@
 #include "clang/AST/ExprCXX.h"
 #include "clang/Basic/SourceManager.h"
 
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/StringRef.h"
@@ -113,6 +114,23 @@ inline bool isOneOf(llvm::StringRef name,
 // Sees through a comma: a macro that records the source position first
 // expands to (note(__FILE__, __LINE__), function)(arguments).
 const clang::FunctionDecl *calleeOf(const clang::CallExpr *call);
+
+// The arguments, the first of which belongs to the callee's first
+// parameter: an operator call lists the object before them.
+llvm::ArrayRef<const clang::Expr *>
+argumentsOf(const clang::CallExpr *call, const clang::FunctionDecl *callee);
+
+// Calls `fn` with every expression the statement lets be written to:
+// assigned, its address taken, or bound to a reference that is not const.
+// `assigned` is the value when it is known. p += 1 is no write: it moves
+// within what p already points to.
+void forEachWrite(const clang::Stmt *stmt,
+                  llvm::function_ref<void(const clang::Expr *target,
+                                          const clang::Expr *assigned)>
+                      fn);
+
+// The variable an expression names, or nullptr.
+const clang::VarDecl *variableIn(const clang::Expr *expr);
 
 // Strips parentheses, casts, and the temporaries and cleanups around an
 // expression.
