@@ -126,6 +126,15 @@ private:
     return it == objects_.end() ? nullptr : &it->second;
   }
 
+  // What a member is reached through: p in p->close and in (*p).close.
+  static const clang::Expr *baseOf(const clang::MemberExpr *member) {
+    const clang::Expr *base = member->getBase()->IgnoreParens();
+    if (const auto *op = llvm::dyn_cast<clang::UnaryOperator>(base);
+        op && op->getOpcode() == clang::UO_Deref && !member->isArrow())
+      return op->getSubExpr();
+    return base;
+  }
+
   // The object a member of which an argument points into: &object->member.
   Object *objectInto(const clang::Expr *arg) {
     arg = stripCasts(arg);
@@ -232,6 +241,7 @@ private:
         for (const clang::Expr *value : alias.values)
           if (Object *object = objectOf(value); object && object != &alias) {
             object->whole = object->whole || alias.whole;
+            object->returned = object->returned || alias.returned;
             object->members.insert(alias.members.begin(), alias.members.end());
             object->handedTo.insert(alias.handedTo.begin(),
                                     alias.handedTo.end());
@@ -297,9 +307,10 @@ private:
             handled(side);
       }
     } else if (const auto *member = llvm::dyn_cast<clang::MemberExpr>(stmt)) {
-      if (Object *object = objectOf(member->getBase())) {
+      if (const clang::Expr *base = baseOf(member);
+          Object *object = objectOf(base)) {
         object->touched = true;
-        handled(member->getBase());
+        handled(base);
       }
       if (isCallbackField(member->getMemberDecl()) &&
           !writes_.contains(member))
@@ -309,6 +320,12 @@ private:
           op && op->getOperator() == clang::OO_Equal)
         replaced(op->getArg(0));
       readCall(call);
+    } else if (const auto *made =
+                   llvm::dyn_cast<clang::CXXConstructExpr>(stmt)) {
+      const clang::CXXConstructorDecl *callee = made->getConstructor();
+      pass(callee, {made->getArgs(), made->getNumArgs()},
+           names_.key(callee).empty() ||
+               names_.inSystemHeader(callee->getLocation()));
     } else if (const auto *ret = llvm::dyn_cast<clang::ReturnStmt>(stmt)) {
       if (const clang::Expr *value = ret->getRetValue())
         returned(value);
@@ -348,6 +365,23 @@ private:
     return from.empty() || from == kUncleared ? nullptr : &results_[from];
   }
 
+  // Whether an object can be from any factory: held elsewhere, or returned
+  // by a call that does not say which function it reaches.
+  bool fromAnywhere(const clang::Expr *value) {
+    if (objectOf(value))
+      return false; // an alias
+    value = stripCasts(value);
+    if (llvm::isa<clang::CXXNewExpr>(value) || variableIn(value))
+      return variableIn(value) && !isLocal(variableIn(value));
+    if (const auto *op = llvm::dyn_cast<clang::UnaryOperator>(value))
+      return op->getOpcode() != clang::UO_AddrOf;
+    return !llvm::isa<clang::CallExpr>(value) || indirect(value);
+  }
+
+  static bool isLocal(const clang::VarDecl *var) {
+    return var->isLocalVarDeclOrParm() && !var->isStaticLocal();
+  }
+
   // A call that does not say which function it reaches.
   static bool indirect(const clang::Expr *value) {
     const auto *call = llvm::dyn_cast<clang::CallExpr>(stripCasts(value));
@@ -356,19 +390,21 @@ private:
 
   void set(const clang::MemberExpr *member) {
     const std::string key = names_.key(member->getMemberDecl()).str();
-    if (Object *object = objectOf(member->getBase())) {
+    const clang::Expr *base = baseOf(member);
+    Object *object = objectOf(base);
+    if (!object)
+      object = resultOf(base);
+    if (object) {
       object->members.insert(key);
       return;
     }
-    if (Object *object = resultOf(member->getBase())) {
-      object->members.insert(key);
-      return;
-    }
+    if (llvm::isa<clang::CXXNewExpr>(stripCasts(base)))
+      return; // (new Ops)->close = f says nothing of others
     // owner->ops->close = f. Not ops.close of a variable or a member that
     // is no pointer: those are not from an allocation of their own.
     const auto *ref =
-        llvm::dyn_cast<clang::DeclRefExpr>(member->getBase()->IgnoreParens());
-    if (member->isArrow() ||
+        llvm::dyn_cast<clang::DeclRefExpr>(base->IgnoreParens());
+    if (base->getType()->isPointerType() ||
         (ref && ref->getDecl()->getType()->isReferenceType()))
       keptMembers_.insert(key);
   }
@@ -387,14 +423,17 @@ private:
         object->handedTo.emplace(callee.str(), index);
       return;
     }
+    if (!fromAnywhere(pointer))
+      return;
     if (const std::string key = recordKey(recordBehind(pointer->getType()));
         !key.empty())
       kept_.insert({key, callee.str(), index});
   }
 
   void returned(const clang::Expr *value) {
-    if (fn_->getReturnType()->isBooleanType()) {
-      if (objectOf(value))
+    const clang::QualType type = fn_->getReturnType();
+    if (!pointsToRecord(type) && !type->isVoidPointerType()) {
+      if (objectOf(value) && (type->isBooleanType() || type->isVoidType()))
         handled(value);
       return;
     }
@@ -403,11 +442,9 @@ private:
       handled(value);
       return;
     }
-    const clang::QualType type = fn_->getReturnType();
     const clang::Expr *whole = value;
     value = stripCasts(value);
-    if (!(pointsToRecord(type) || type->isVoidPointerType()) ||
-        value->isNullPointerConstant(
+    if (value->isNullPointerConstant(
             context_, clang::Expr::NPC_ValueDependentIsNotNull))
       return;
     if (const auto *pick = llvm::dyn_cast<clang::ConditionalOperator>(value)) {
@@ -464,8 +501,6 @@ private:
 
   void readCall(const clang::CallExpr *call) {
     const clang::FunctionDecl *callee = calleeOf(call);
-    const llvm::StringRef name = plainName(callee);
-    const bool frees = isOneOf(name, {"free", "kfree", "vfree", "kvfree"});
     const llvm::StringRef key = callee ? names_.key(callee) : "";
     const bool unseen =
         key.empty() || names_.inSystemHeader(callee->getLocation());
@@ -487,6 +522,15 @@ private:
         callee ? argumentsOf(call, callee)
                : llvm::ArrayRef<const clang::Expr *>(call->getArgs(),
                                                      call->getNumArgs());
+    pass(callee, args, unseen || isDispatched(call));
+  }
+
+  // Objects given to a function; `unseen` when its body is not known.
+  void pass(const clang::FunctionDecl *callee,
+            llvm::ArrayRef<const clang::Expr *> args, bool unseen) {
+    const llvm::StringRef name = plainName(callee);
+    const bool frees = isOneOf(name, {"free", "kfree", "vfree", "kvfree"});
+    const llvm::StringRef key = callee ? names_.key(callee) : "";
     for (unsigned i = 0; i < args.size(); ++i) {
       Object *object = objectOf(args[i]);
       if (!object) {
@@ -494,7 +538,8 @@ private:
         if (const auto *op =
                 llvm::dyn_cast<clang::UnaryOperator>(stripCasts(args[i]));
             op && op->getOpcode() == clang::UO_Deref && takesReference(callee, i))
-          if (Object *referred = objectOf(op->getSubExpr()))
+          if (Object *referred = objectOf(op->getSubExpr());
+              referred || (referred = resultOf(op->getSubExpr())))
             referred->whole = true;
         if (key.empty())
           if (Object *made = resultOf(args[i]))
@@ -512,7 +557,7 @@ private:
       if (frees)
         continue;
       object->touched = true;
-      if (unseen || i >= callee->getNumParams() || isDispatched(call) ||
+      if (unseen || i >= callee->getNumParams() ||
           !callee->getParamDecl(i)->getType()->isPointerType())
         object->whole = true;
       else
@@ -541,9 +586,7 @@ private:
   bool guarded(const clang::MemberExpr *member) const {
     bool other = false;
     const auto look = [&](const clang::Expr *condition) {
-      if (!condition)
-        other = true;
-      else
+      if (condition) // a loop without one says nothing of the member
         forEachStmt(condition, [&](const clang::Stmt *inner) {
           const auto *read = llvm::dyn_cast<clang::MemberExpr>(inner);
           other = other ||
@@ -603,7 +646,7 @@ private:
     }
     std::string from;
     for (const clang::Expr *value : object.values) {
-      if (indirect(value)) { // whichever factory it came from
+      if (fromAnywhere(value)) {
         keptMembers_.insert(object.members.begin(), object.members.end());
         const std::string key =
             recordKey(recordBehind(object.var->getType()));
@@ -636,6 +679,8 @@ private:
         context_.getPrintingPolicy()));
     out_.str(names_.at(object.values.front()->getExprLoc()));
     out_.str(reportScope(fn_));
+    out_.str(fn_->isTemplateInstantiation() ? names_.key(fn_)
+                                            : llvm::StringRef());
     body(object, object.whole || object.escapes);
   }
 
@@ -674,18 +719,25 @@ private:
     if (const clang::VarDecl *var = variableIn(value)) {
       std::set<std::string> from;
       bool inside = false;
+      unsigned mentions = 0; // but for assignments to it
       forEachStmt(whole, [&](const clang::Stmt *stmt) {
+        const auto *ref = llvm::dyn_cast<clang::DeclRefExpr>(stmt);
+        mentions += ref && ref->getDecl() == var;
         if (const auto *decls = llvm::dyn_cast<clang::DeclStmt>(stmt))
           for (const clang::Decl *decl : decls->decls())
             inside = inside || decl == var;
         const auto *op = llvm::dyn_cast<clang::BinaryOperator>(stmt);
         if (op && op->getOpcode() == clang::BO_Assign &&
-            variableIn(op->getLHS()) == var)
+            variableIn(op->getLHS()) == var) {
           from.insert(sourceOf(op->getRHS()));
+          --mentions;
+        }
       });
       if (inside && var->hasInit())
         from.insert(sourceOf(var->getInit()));
-      return inside && from.size() == 1 ? *from.begin() : std::string();
+      // The last one is the value; another may clear or fill the memory.
+      return inside && mentions == 1 && from.size() == 1 ? *from.begin()
+                                                         : std::string();
     }
     if (const auto *made = llvm::dyn_cast<clang::CXXNewExpr>(value)) {
       // new T for a T without a constructor that does something leaves the
@@ -743,6 +795,7 @@ struct Factory {
   llvm::StringRef recordName;
   llvm::StringRef site;
   llvm::StringRef scope;
+  llvm::StringRef instance; // of a template: which
   Setting set;
 };
 
@@ -765,7 +818,7 @@ public:
     settleKept();
     // One function has a fact in every TU that includes its header. Two
     // instances of a template at one place can set different members.
-    std::map<std::tuple<llvm::StringRef, llvm::StringRef, bool,
+    std::map<std::tuple<llvm::StringRef, llvm::StringRef, llvm::StringRef, bool,
                         std::set<llvm::StringRef>>,
              std::vector<const Factory *>>
         factories;
@@ -781,7 +834,8 @@ public:
       factory.set.handedTo.clear();
       for (const std::string &callee : to)
         adopt(factory.set, callee);
-      factories[{factory.site, factory.record, factory.set.whole,
+      factories[{factory.site, factory.record, factory.instance,
+                 factory.set.whole,
                  factory.set.members}]
           .push_back(&factory);
     }
@@ -838,6 +892,7 @@ private:
           object.recordName = in.str();
           object.site = in.str();
           object.scope = in.str();
+          object.instance = in.str();
         } else {
           object.allocator = in.str();
         }

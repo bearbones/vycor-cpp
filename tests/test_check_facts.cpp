@@ -2169,6 +2169,21 @@ Ops *good() { Ops *o = new Ops; o->id = 1; return o; }
         Lines{});
   CHECK(find("int finish(Ops *o) { fill(o); return 1; }\n"
              "int at_start = finish(good());") == Lines{});
+  CHECK(find("struct Own { Ops *ops; }; void g(Own *w) { w->ops = good(); "
+             "Ops *o = w->ops; o->cb = f; }") == Lines{});
+  CHECK(find("Ops *wrap() { Ops *a = good(); Ops *b = a; return b; }\n"
+             "void g() { wrap()->cb = f; }") == Lines{});
+  CHECK(find("void g() { Ops *o = good(); (*o).cb = f; }") == Lines{});
+  CHECK(find("struct Init { Init(Ops *o) { o->cb = f; } };\n"
+             "void g() { Ops *o = good(); Init i(o); }") == Lines{});
+  CHECK(find("struct Init { Init(Ops *o) { o->cb = f; } };\n"
+             "void g() { Init i(good()); }") == Lines{});
+  CHECK(find("void init(Ops &); void g() { init(*good()); }") == Lines{});
+  CHECK(find("struct Base { virtual void init(Ops *) {} };\n"
+             "void g(Base &b) { b.init(good()); }") == Lines{});
+  // Another object of the type.
+  CHECK(find("void g() { fill(new Ops); (new Ops)->cb = f; }") ==
+        Lines{"a.cpp:7"});
   CHECK(find("void g(const Ops &); void h() { g(*good()); }") ==
         Lines{"a.cpp:7"});
   // Reached through a pointer or a virtual function: any.
@@ -2196,6 +2211,11 @@ Ops *make() { Ops *o = new Ops; o->id = 1; return o; }
   };
   CHECK(find("") == Lines{});
   CHECK(find("auto slot = &make()->cb;") == Lines{});
+  CHECK(find("void g(Ops *(&all)[2]) { for (Ops *o : all) o->cb(); }") ==
+        Lines{"a.cpp:5"});
+  CHECK(find("void g(Ops *o) { o->cb(); } void h() { fill(make()); }\n"
+             "void d() { Ops *o = new Ops; o->id = 1; return (void)o; }") ==
+        Lines{});
   // Read before the other member is.
   CHECK(find("void g(Ops *o) { if (!o->cb || !o->id) return; o->cb(); }") ==
         Lines{"a.cpp:5"});
@@ -2239,12 +2259,14 @@ struct ops { int id; void (*cb)(void); };
 void run(struct ops *o) { o->cb(); }
 struct ops *by_const(void) { const unsigned flags = GFP_KERNEL | __GFP_ZERO;
   struct ops *o = kmalloc(sizeof *o, flags); o->id = 1; return o; }
+struct ops *by_macro(void) { struct ops *o = ({ void *p = kmalloc(sizeof *o, GFP_KERNEL);
+  __builtin_memset(p, 0, sizeof *o); p; }); o->id = 1; return o; }
 struct ops *by_node(int node) {
   struct ops *o = kmalloc_node(sizeof *o, GFP_KERNEL, node); o->id = 1; return o; }
 struct ops *by_variable(int z) { unsigned flags = GFP_KERNEL; if (z) flags |= __GFP_ZERO;
   struct ops *o = kmalloc(sizeof *o, flags); o->id = 1; return o; }
 )cpp"}});
-  CHECK(lines(found) == Lines{"k.c:10"});
+  CHECK(lines(found) == Lines{"k.c:12"});
 }
 
 TEST_CASE("callback-field: two C files with a struct of one name",
