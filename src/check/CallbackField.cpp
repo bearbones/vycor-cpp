@@ -95,11 +95,8 @@ public:
     forEachInitializer(context_, [&](const clang::NamedDecl *at,
                                      const clang::Expr *init) {
       start(at);
-      forEachStmt(init, [&](const clang::Stmt *stmt) {
-        if (const auto *member = llvm::dyn_cast<clang::MemberExpr>(stmt);
-            member && isCallbackField(member->getMemberDecl()))
-          fieldRead(member);
-      });
+      scan(init);
+      finish();
     });
   }
 
@@ -205,7 +202,12 @@ private:
               assign(objects_[var], var->getInit());
           }
     });
-    forEachStmt(fn, [&](const clang::Stmt *stmt) {
+    scan(fn);
+    finish();
+  }
+
+  template <class Root> void scan(const Root *root) {
+    forEachStmt(root, [&](const clang::Stmt *stmt) {
       forEachWrite(stmt, [&](const clang::Expr *target, const clang::Expr *) {
         if (const auto *member =
                 llvm::dyn_cast<clang::MemberExpr>(target->IgnoreParens());
@@ -215,10 +217,26 @@ private:
         }
       });
     });
-    forEachStmt(fn, [&](const clang::Stmt *stmt) { read(stmt); });
+    forEachStmt(root, [&](const clang::Stmt *stmt) { read(stmt); });
     // Every other mention of the pointer: compared, tested and followed
     // are harmless; anything else may set what this function does not.
-    forEachStmt(fn, [&](const clang::Stmt *stmt) { otherUses(stmt); });
+    forEachStmt(root, [&](const clang::Stmt *stmt) { otherUses(stmt); });
+  }
+
+  void finish() {
+    // q = p; q->close = f; sets it in what p points to. Chains of locals are
+    // short: a few rounds follow them.
+    for (unsigned round = 0; round < 4; ++round)
+      for (const clang::ValueDecl *var : order_) {
+        const Object &alias = objects_[var];
+        for (const clang::Expr *value : alias.values)
+          if (Object *object = objectOf(value); object && object != &alias) {
+            object->whole = object->whole || alias.whole;
+            object->members.insert(alias.members.begin(), alias.members.end());
+            object->handedTo.insert(alias.handedTo.begin(),
+                                    alias.handedTo.end());
+          }
+      }
     for (const clang::ValueDecl *var : order_)
       emit(objects_[var]);
     for (const auto &[from, object] : results_)
@@ -252,6 +270,12 @@ private:
     if (value->isNullPointerConstant(
             context_, clang::Expr::NPC_ValueDependentIsNotNull))
       return;
+    if (const auto *pick =
+            llvm::dyn_cast<clang::ConditionalOperator>(stripCasts(value))) {
+      assign(object, pick->getTrueExpr());
+      assign(object, pick->getFalseExpr());
+      return;
+    }
     object.values.push_back(value);
   }
 
@@ -466,6 +490,15 @@ private:
     for (unsigned i = 0; i < args.size(); ++i) {
       Object *object = objectOf(args[i]);
       if (!object) {
+        // init(*object): what a reference reaches is not followed.
+        if (const auto *op =
+                llvm::dyn_cast<clang::UnaryOperator>(stripCasts(args[i]));
+            op && op->getOpcode() == clang::UO_Deref && takesReference(callee, i))
+          if (Object *referred = objectOf(op->getSubExpr()))
+            referred->whole = true;
+        if (key.empty())
+          if (Object *made = resultOf(args[i]))
+            made->whole = true;
         // memset(&object->first, 0, ...) goes on to the members after it.
         if (Object *into = objectInto(args[i]);
             into && (unseen || isOneOf(name, {"memset", "memcpy", "memmove"})))
@@ -487,6 +520,14 @@ private:
     }
   }
 
+  static bool takesReference(const clang::FunctionDecl *callee, unsigned i) {
+    if (!callee || i >= callee->getNumParams())
+      return true;
+    const clang::QualType type = callee->getParamDecl(i)->getType();
+    return type->isReferenceType() &&
+           !type.getNonReferenceType().isConstQualified();
+  }
+
   void otherUses(const clang::Stmt *stmt) {
     const auto *expr = llvm::dyn_cast<clang::Expr>(stmt);
     if (!expr || handled_.contains(expr) ||
@@ -505,8 +546,11 @@ private:
       else
         forEachStmt(condition, [&](const clang::Stmt *inner) {
           const auto *read = llvm::dyn_cast<clang::MemberExpr>(inner);
-          other = other || (read && !isCallbackField(read->getMemberDecl()) &&
-                            llvm::isa<clang::FieldDecl>(read->getMemberDecl()));
+          other = other ||
+                  (read && !isCallbackField(read->getMemberDecl()) &&
+                   llvm::isa<clang::FieldDecl>(read->getMemberDecl()) &&
+                   context_.getSourceManager().isBeforeInTranslationUnit(
+                       read->getBeginLoc(), member->getBeginLoc()));
         });
     };
     conditions_.around(member, look);
@@ -556,7 +600,6 @@ private:
       header(kParam);
       out_.num(param ? param->getFunctionScopeIndex() : kThis);
       body(object, object.whole || object.escapes);
-      return;
     }
     std::string from;
     for (const clang::Expr *value : object.values) {
@@ -575,7 +618,8 @@ private:
       if (!from.empty() && from != kUncleared)
         result(from, object);
     }
-    if (object.values.size() != 1 || from.empty())
+    if (param || object.var == fn_ || object.values.size() != 1 ||
+        from.empty())
       return;
     const clang::QualType type =
         object.var->getType()->getAs<clang::PointerType>()->getPointeeType();
@@ -597,8 +641,8 @@ private:
 
   void header(uint32_t origin) {
     out_.num(kObject);
-    out_.str(names_.key(fn_));
-    out_.str(fn_->getQualifiedNameAsString());
+    out_.str(names_.key(at_));
+    out_.str(at_->getQualifiedNameAsString());
     out_.num(origin);
   }
 
@@ -657,7 +701,8 @@ private:
     }
     const auto *call = llvm::dyn_cast<clang::CallExpr>(value);
     const clang::FunctionDecl *callee = call ? calleeOf(call) : nullptr;
-    return callee ? allocator(call, callee) : std::string();
+    return callee && !isDispatched(call) ? allocator(call, callee)
+                                         : std::string();
   }
 
   clang::ASTContext &context_;
@@ -724,11 +769,22 @@ public:
                         std::set<llvm::StringRef>>,
              std::vector<const Factory *>>
         factories;
-    for (const Factory &factory : factories_)
-      if (allocators_.count(factory.allocator.str()))
-        factories[{factory.site, factory.record, factory.set.whole,
-                   factory.set.members}]
-            .push_back(&factory);
+    for (const auto &[fn, from] : returns_)
+      for (const auto &source : from)
+        returnedBy_[source.first].push_back(fn);
+    for (Factory &factory : factories_) {
+      const auto members = records_.find(factory.record);
+      if (members == records_.end() || members->second.empty() ||
+          !allocators_.count(factory.allocator.str()))
+        continue;
+      const std::vector<std::string> to = std::move(factory.set.handedTo);
+      factory.set.handedTo.clear();
+      for (const std::string &callee : to)
+        adopt(factory.set, callee);
+      factories[{factory.site, factory.record, factory.set.whole,
+                 factory.set.members}]
+          .push_back(&factory);
+    }
     // The members each leaves unset, and how many set each.
     std::map<llvm::StringRef, std::pair<unsigned, unsigned>> peers;
     std::vector<std::pair<const Factory *, Member>> unset;
@@ -936,19 +992,19 @@ private:
 
   Setting everythingSet(const std::vector<const Factory *> &copies) const {
     Setting out = copies.front()->set;
-    for (const std::string &callee : copies.front()->set.handedTo)
-      adopt(out, callee);
     // A caller may finish the object it was given, also one that got it
     // from a function that returns the factory's result.
     std::set<std::string> sources;
+    std::vector<std::string> next;
     for (const Factory *copy : copies)
-      sources.insert(copy->fn.str());
-    for (bool changed = true; changed;) {
-      changed = false;
-      for (const auto &[fn, from] : returns_)
-        for (const auto &source : from)
-          if (sources.count(source.first))
-            changed = sources.insert(fn).second || changed;
+      next.push_back(copy->fn.str());
+    while (!next.empty()) {
+      const std::string source = std::move(next.back());
+      next.pop_back();
+      if (!sources.insert(source).second)
+        continue;
+      if (auto it = returnedBy_.find(source); it != returnedBy_.end())
+        next.insert(next.end(), it->second.begin(), it->second.end());
     }
     for (const std::string &source : sources) {
       auto it = results_.find(source);
@@ -998,6 +1054,7 @@ private:
   llvm::StringMap<ReadFact> reads_;
   // By function, with whether returning it is all that is done.
   std::map<std::string, std::set<std::pair<std::string, bool>>> returns_;
+  std::map<std::string, std::vector<std::string>> returnedBy_;
   Setting kept_;
   std::set<llvm::StringRef> keptWhole_; // records
   std::set<std::pair<llvm::StringRef, std::string>> keptBy_;

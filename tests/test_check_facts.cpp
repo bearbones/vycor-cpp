@@ -2158,6 +2158,19 @@ Ops *good() { Ops *o = new Ops; o->id = 1; return o; }
   CHECK(find(bad + "void g() { fill(good()); }") == Lines{"a.cpp:8"});
   CHECK(find("extern const Ops standard;\n"
              "void g() { Ops *o = good(); *o = standard; }") == Lines{});
+  CHECK(find("void g(bool b) { Ops *o = b ? good() : nullptr; if (o) o->cb = "
+             "f; }") == Lines{});
+  CHECK(find("void g(Ops *o) { if (!o) o = good(); o->cb = f; }") == Lines{});
+  CHECK(find("void g() { Ops *o = good(); Ops *p = o; p->cb = f; run(o); }") ==
+        Lines{});
+  CHECK(find("void init(Ops &); void g() { Ops *o = good(); init(*o); }") ==
+        Lines{});
+  CHECK(find("void (*finish)(Ops *) = fill; void g() { finish(good()); }") ==
+        Lines{});
+  CHECK(find("int finish(Ops *o) { fill(o); return 1; }\n"
+             "int at_start = finish(good());") == Lines{});
+  CHECK(find("void g(const Ops &); void h() { g(*good()); }") ==
+        Lines{"a.cpp:7"});
   // Reached through a pointer or a virtual function: any.
   CHECK(find("Ops *(*make)() = good;\n"
              "void g() { Ops *o = make(); o->cb = f; }") == Lines{});
@@ -2168,6 +2181,40 @@ Ops *good() { Ops *o = new Ops; o->id = 1; return o; }
              "}") == Lines{});
   CHECK(find("bool h() { Ops *o = new Ops; o->id = 2; return o; }\n"
              "void g() { fill(good()); }") == Lines{});
+}
+
+TEST_CASE("callback-field: what is no read, and what allocates",
+          "[check][callback-field]") {
+  const std::string start = R"cpp(
+#include <cstdlib>
+struct Ops { int id; void (*cb)(); };
+void f(); void fill(Ops *o) { o->cb = f; } void noop(Ops *o) { o->id = 2; }
+Ops *make() { Ops *o = new Ops; o->id = 1; return o; }
+)cpp";
+  const auto find = [&](const std::string &code) {
+    return lines(callbackFields({{"a.cpp", start + code}}));
+  };
+  CHECK(find("") == Lines{});
+  CHECK(find("auto slot = &make()->cb;") == Lines{});
+  // Read before the other member is.
+  CHECK(find("void g(Ops *o) { if (!o->cb || !o->id) return; o->cb(); }") ==
+        Lines{"a.cpp:5"});
+  CHECK(find("void g(Ops *o) { if (!o->id || !o->cb) return; o->cb(); }") ==
+        Lines{});
+  const std::string use = "void g(Ops *o) { o->cb(); }\n";
+  CHECK(find(use + "void h() { fill(make()); }\n"
+                   "struct A { virtual void *get() { return malloc(16); } };\n"
+                   "struct B : A { void *get() override { return calloc(1, 16); "
+                   "} };\n"
+                   "Ops *from(A &a) { Ops *o = (Ops *)a.get(); o->id = 1; "
+                   "return o; }") == Lines{});
+  const std::string pick = "void h() { fill(make()); }\n"
+                           "template <bool B> Ops *pick() { Ops *o = new Ops; "
+                           "if constexpr (B) fill(o); else noop(o); return o; }\n";
+  CHECK(find(use + pick + "Ops *a = pick<true>(); Ops *b = pick<false>();") ==
+        Lines{"a.cpp:8"});
+  CHECK(find(use + pick + "Ops *b = pick<false>(); Ops *a = pick<true>();") ==
+        Lines{"a.cpp:8"});
 }
 
 TEST_CASE("callback-field: templates, initializers and allocation flags",
