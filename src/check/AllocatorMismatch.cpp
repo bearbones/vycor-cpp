@@ -255,6 +255,15 @@ private:
     return key.empty() ? std::string() : ("F" + key).str();
   }
 
+  // An overrider with a body is also one of each function it overrides.
+  void defines(const clang::FunctionDecl *fn) {
+    out_.num(kDefines);
+    out_.str(names_.key(fn));
+    if (const auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(fn))
+      for (const clang::CXXMethodDecl *base : method->overridden_methods())
+        defines(base);
+  }
+
   // ---- where a value comes from ---------------------------------------
 
   Sources unknown() const { return {kUnknown, {}}; }
@@ -394,8 +403,7 @@ private:
                     [&](const clang::ParmVarDecl *param) {
                       return assignable(param->getType()) != nullptr;
                     })) {
-      out_.num(kDefines);
-      out_.str(names_.key(fn));
+      defines(fn);
     }
     forEachStmt(fn, [&](const clang::Stmt *stmt) {
       survey(stmt);

@@ -1726,6 +1726,24 @@ void f() { T *t = new T; t->~T(); ::operator delete(t); }
         Lines{"use.cpp:34", "use.cpp:37", "use.cpp:42", "use.cpp:43"});
 }
 
+TEST_CASE("allocator-mismatch: an object given to a virtual function",
+          "[check][allocator-mismatch]") {
+  const auto found = allocators({{"use.cpp", R"cpp(
+#include <cstdlib>
+struct Seen { char *data; };
+struct Hidden { char *data; };
+struct Callbacks { virtual void on(Seen *) = 0; virtual void on(Hidden *) = 0; };
+struct Middle : Callbacks { void on(Seen *) override = 0; };
+struct Mine : Middle { void on(Seen *s) override { s->data = (char *)malloc(4); }
+                       void on(Hidden *) override; };
+void set(Hidden &h) { h.data = (char *)malloc(4); }
+void call(Callbacks &c, Seen *s, Hidden *h) { c.on(s); c.on(h); }
+void drop(Seen *s) { delete[] s->data; }
+void drop(Hidden *h) { delete[] h->data; }
+)cpp"}});
+  CHECK(lines(found) == Lines{"use.cpp:11"});
+}
+
 TEST_CASE("allocator-mismatch: what decides whether a function releases",
           "[check][allocator-mismatch]") {
   const auto found = allocators({{"use.c", R"cpp(
