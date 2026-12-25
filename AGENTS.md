@@ -21,7 +21,7 @@ Tree) infrastructure to:
    queries from the shell (`megascope <tool>`, `batch`, `dump`) for
    LLM-assisted code analysis (security audits, dead code, etc.). Given source selection flags instead of an index, the
    query verbs bake the selected TUs in memory and answer (ephemeral
-   mode — the former `prism` subcommand).
+   mode).
 
 It is designed to be called by external tooling (e.g. a Python orchestrator,
 or an LLM agent using the megascope verbs for security vulnerability
@@ -33,17 +33,16 @@ analysis).
 
 Glass and optics. **vycor** is the Corning glass family the C++ tool draws
 its name from (sibling to Pyrex, more demanding spec); the `-cpp` suffix
-leaves the bare `vycor` for a future Python sibling. **check** relieves
-latent stress — ADL/CTAD fragility. **morph** reshapes amorphous structure —
+marks the C++ member of the family, whose Python counterpart is `pyrx`.
+**check** relieves latent stress — ADL/CTAD fragility. **morph** reshapes amorphous structure —
 AST transforms. **megascope** is the persistent far-seeing instrument — the
-cross-TU index and its query verbs (its ephemeral mode absorbed **prism**,
-which decomposed one point into its components — call-site control flow).
+cross-TU index and its query verbs.
 
 ---
 
 ## Feature Layout
 
-The codebase is split into four feature areas:
+The codebase is split into these feature areas:
 
 ### `check` — ADL/CTAD Analysis
 
@@ -757,7 +756,7 @@ To add a new subcommand, follow the pattern in `main.cpp`:
 ### Indexed vs ephemeral
 
 - **Indexed**: `megascope index` bakes a unified call graph + control-flow index into a file once; every tool verb (`megascope get-callers --name f`, `megascope batch`, `megascope dump`) loads it and answers. **Always index for security audits or multi-file analysis.**
-- **Ephemeral**: the same verbs given `--source`/`--source-list`/`--source-re` (with `--build-path`) bake those TUs in memory per invocation and answer — quick single-file investigations, the role the removed `prism` subcommand played. The bake sees only the selected TUs, so cross-file callers are invisible.
+- **Ephemeral**: the same verbs given `--source`/`--source-list`/`--source-re` (with `--build-path`) bake those TUs in memory per invocation and answer — quick single-file investigations. The bake sees only the selected TUs, so cross-file callers are invisible.
 
 ### Edge Collapse (--collapse-paths)
 
