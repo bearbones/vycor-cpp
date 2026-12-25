@@ -79,6 +79,7 @@ initial seeding and may evolve. Organizations can define their own groups
 | [inferred-format-string](inferred-format-string.md) | off | warning (no known caller: note) | — | Non-literal text passed as the format of a printf-style wrapper that has no format attribute, inferred across TUs |
 | [void-context-type-mismatch](void-context-type-mismatch.md) | off | warning | — | An object passed through a `void *` to a function in any TU that casts it to an unrelated type |
 | [error-pointer-mismatch](error-pointer-mismatch.md) | off | warning | — | A result tested only for null that can be an error pointer (`ERR_PTR`, `MAP_FAILED`), or the reverse, and is then dereferenced |
+| [allocator-mismatch](allocator-mismatch.md) | off | warning, note when a TU failed to parse | — | Memory released by a function of another family than allocated it: `malloc` and `delete`, `new[]` and `free`, `vmalloc` and `kfree` |
 
 Severity is the SARIF `level` and what `--fail-on` compares against:
 `error` for ill-formed programs (IFNDR, ODR), `warning` for proven

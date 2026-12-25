@@ -1,0 +1,39 @@
+{
+ "schema": 1,
+ "title": "Memory released by another family than the one that allocated it in another TU (check allocator-mismatch): malloc stored to a member and released with delete[], and a new[] result handed to a function that calls free; the matching pairs, and a member whose allocator depends on a flag, are not reported",
+ "sources": [
+  "image.cpp",
+  "load.cpp"
+ ],
+ "queries": [
+  {
+   "id": "allocator-mismatch",
+   "argv": ["check", "--checks=-all,allocator-mismatch", "--threads", "1"],
+   "expect": {
+    "exit": 1,
+    "lines": {
+     "present": [
+      "image\\.cpp:6:3: \\[allocator-mismatch\\] .* destroy passes 'image->pixels' to delete\\[\\], but it comes from malloc \\(load at .*load\\.cpp:7:",
+      "image\\.cpp:22:3: \\[allocator-mismatch\\] .* main passes 'describe\\(&image\\)' to free through a function that releases its parameter, but it comes from new\\[\\]"
+     ],
+     "absent": [
+      "image->name",
+      "palette",
+      "passes 'text'"
+     ]
+    }
+   }
+  },
+  {
+   "id": "off-by-default",
+   "argv": ["check", "--threads", "1"],
+   "expect": {
+    "exit": 0,
+    "lines": {
+     "present": ["no issues found"],
+     "absent": ["allocator-mismatch"]
+    }
+   }
+  }
+ ]
+}

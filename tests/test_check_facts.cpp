@@ -1539,3 +1539,133 @@ int h(const Ops &o) { int *p = o.map(1); if (!p) return 0; return *p; }
                            "calls it through 'open'"));
   CHECK(mentions(found[0], "2 calls through that member do so"));
 }
+
+
+// ---------------------------------------------------------------------------
+// allocator-mismatch
+// ---------------------------------------------------------------------------
+
+namespace {
+std::vector<Diagnostic> allocators(const std::map<std::string, std::string> &f) {
+  return FactFixture(f).run("allocator-mismatch");
+}
+} // namespace
+
+TEST_CASE("allocator-mismatch: a field allocated and released in two TUs",
+          "[check][allocator-mismatch]") {
+  const auto found = allocators({{"buffer.h", R"cpp(#pragma once
+struct Buffer {
+  char *text;
+  int *numbers;
+  int *mixed;
+  char *given;
+  char *escaped;
+  char *copied;
+};
+char *read_text();
+int *one_number();
+void release_text(char *text);
+void fill(char **out);
+)cpp"},
+                                {"make.cpp", R"cpp(#include "buffer.h"
+#include <stdlib.h>
+#include <string.h>
+void make(Buffer *b, char *from, int n) {
+  b->text = strdup(from);
+  b->numbers = new int[n];
+  if (n) b->mixed = new int[n];
+  else b->mixed = (int *)malloc(4);
+  b->given = from;
+  b->escaped = (char *)malloc(4);
+  fill(&b->escaped);
+  char *copy = (char *)malloc(n);
+  b->copied = copy;
+}
+char *read_text() { char *t = 0; t = (char *)malloc(9); return t; }
+int *one_number() { return new int(3); }
+void release_text(char *text) { delete[] text; }
+)cpp"},
+                                {"drop.cpp", R"cpp(#include "buffer.h"
+#include <stdlib.h>
+void drop(Buffer *b) {
+  free(b->text);
+  delete b->numbers;
+  delete[] b->mixed;
+  free(b->given);
+  delete b->escaped;
+  delete[] b->copied;
+  release_text(b->text);
+  delete[] read_text();
+  int *one = one_number();
+  free(one);
+  delete one_number();
+}
+)cpp"}});
+  CHECK(lines(found) == Lines{"drop.cpp:10", "drop.cpp:11", "drop.cpp:13",
+                              "drop.cpp:5", "drop.cpp:9"});
+}
+
+TEST_CASE("allocator-mismatch: releases that depend, and stores out of sight",
+          "[check][allocator-mismatch]") {
+  const auto found = allocators({{"use.cpp", R"cpp(
+#include <stdlib.h>
+struct Box { char *a, *b, *c, *d, *e; union { char *f; char *g; }; };
+struct Fill { Fill(char *&out); };
+struct Base { virtual void take(char *p) { free(p); } };
+struct Free { void operator()(char *p) const { if (p) free(p); } };
+void by_kind(char *p, int kind) { if (kind) free(p); }
+void by_exit(char *p, int kind) { if (!kind) return; free(p); }
+void maybe(char *p, int kind) { if (kind) Free{}(p); }
+void nonnull(char *p) { if (!p) return; Free{}(p); }
+char *&slot(Box &x) { return x.b; }
+void set(Box &x) {
+  x.a = new char[1]; x.b = new char[1]; x.c = new char[1];
+  x.d = new char[1]; x.f = new char[1];
+  Fill fill(x.a);
+  char *&alias = x.c;
+}
+void f(Box &x, Base &base) {
+  free(x.a); free(x.b); free(x.c); free(x.f);
+  by_kind(x.d, 0);
+  by_exit(x.d, 0);
+  maybe(x.d, 0);
+  base.take(x.d);
+  nonnull(x.d);
+  Free{}(x.d);
+  char *local = new char[2];
+  auto change = [&local] { local = nullptr; };
+  free(local);
+}
+)cpp"}});
+  CHECK(lines(found) == Lines{"use.cpp:24", "use.cpp:25"});
+}
+
+TEST_CASE("allocator-mismatch: allocators of a class or a namespace are not "
+          "the library's",
+          "[check][allocator-mismatch]") {
+  const auto found = allocators({{"use.cpp", R"cpp(
+#include <stdlib.h>
+#include <new>
+struct Pooled {
+  void *operator new(size_t n) { return malloc(n); }
+  void operator delete(void *p) { free(p); }
+};
+namespace pool { void *malloc(size_t n) { return new char[n]; } }
+struct Owner {
+  Pooled *pooled;
+  char *raw;
+  Pooled *placed;
+};
+void make(Owner &o, void *memory) {
+  o.pooled = new Pooled;
+  o.raw = static_cast<char *>(pool::malloc(3));
+  o.placed = ::new (memory) Pooled;
+}
+void drop(Owner &o) {
+  free(o.pooled);
+  delete[] o.raw;
+  free(o.placed);
+}
+)cpp"}});
+  CHECK(lines(found) == Lines{});
+}

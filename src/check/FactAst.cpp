@@ -338,4 +338,68 @@ bool isExit(const clang::Stmt *stmt) {
       stmt);
 }
 
+void Conditions::clear() {
+  branch_.clear();
+  why_.clear();
+  tests_.clear();
+}
+
+void Conditions::survey(const clang::Stmt *stmt) {
+  const clang::Stmt *outer = branch_.lookup(stmt);
+  if (outer)
+    for (const clang::Stmt *child : stmt->children())
+      if (child)
+        branch_[child] = outer;
+  const auto under = [&](const clang::Stmt *branch,
+                         const clang::Expr *condition) {
+    if (!branch)
+      return;
+    branch_[branch] = branch;
+    why_[branch] = {condition, outer};
+  };
+  const clang::Expr *condition = nullptr;
+  if (const auto *test = llvm::dyn_cast<clang::IfStmt>(stmt)) {
+    condition = test->getCond();
+    under(test->getThen(), condition);
+    under(test->getElse(), condition);
+  } else if (const auto *cases = llvm::dyn_cast<clang::SwitchStmt>(stmt)) {
+    condition = cases->getCond();
+    under(cases->getBody(), condition);
+  } else if (const auto *loop = llvm::dyn_cast<clang::WhileStmt>(stmt)) {
+    under(loop->getBody(), loop->getCond());
+  } else if (const auto *loop = llvm::dyn_cast<clang::ForStmt>(stmt)) {
+    under(loop->getBody(), loop->getCond());
+  } else if (const auto *loop = llvm::dyn_cast<clang::CXXForRangeStmt>(stmt)) {
+    under(loop->getBody(), nullptr);
+  } else if (const auto *handler = llvm::dyn_cast<clang::CXXCatchStmt>(stmt)) {
+    under(handler->getHandlerBlock(), nullptr);
+  } else if (const auto *pick =
+                 llvm::dyn_cast<clang::AbstractConditionalOperator>(stmt)) {
+    under(pick->getTrueExpr(), pick->getCond());
+    under(pick->getFalseExpr(), pick->getCond());
+  } else if (const auto *op = llvm::dyn_cast<clang::BinaryOperator>(stmt);
+             op && op->isLogicalOp()) {
+    under(op->getRHS(), op->getLHS());
+  }
+  if (!condition)
+    return;
+  bool leaves = false;
+  forEachStmt(stmt, [&](const clang::Stmt *inner) {
+    leaves = leaves || isExit(inner);
+  });
+  if (leaves)
+    tests_.emplace_back(condition, stmt->getBeginLoc());
+}
+
+void Conditions::around(
+    const clang::Stmt *stmt,
+    llvm::function_ref<void(const clang::Expr *)> visit) const {
+  const clang::Stmt *branch = branch_.lookup(stmt);
+  while (branch) {
+    const auto &[condition, outer] = why_.find(branch)->second;
+    visit(condition);
+    branch = outer;
+  }
+}
+
 } // namespace vycor

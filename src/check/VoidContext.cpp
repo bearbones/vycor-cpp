@@ -387,9 +387,8 @@ private:
     changed_.clear();
     fieldWrites_.clear();
     casts_.clear();
-    conditional_.clear();
+    conditions_.clear();
     guards_.clear();
-    tests_.clear();
     firsts_.clear();
   }
 
@@ -401,7 +400,9 @@ private:
       for (const clang::ParmVarDecl *param : fn->parameters())
         pointeeOf(param->getType());
     forEachStmt(fn, [&](const clang::Stmt *stmt) { survey(stmt); });
-    for (const auto &[condition, at] : tests_)
+    // A function that looks at another parameter first may cast this one to
+    // what that parameter says it is.
+    for (const auto &[condition, at] : conditions_.tests())
       guardedBy(condition, at, 0);
     forEachStmt(fn, [&](const clang::Stmt *stmt) { read(stmt); });
     parameterCasts();
@@ -440,51 +441,7 @@ private:
       if (op->isIncrementDecrementOp())
         change(op->getSubExpr(), nullptr);
     }
-    conditions(stmt);
-  }
-
-  // A function that looks at another parameter first may cast this one to
-  // what that parameter says it is.
-  void conditions(const clang::Stmt *stmt) {
-    const auto under = [&](const clang::Stmt *branch) {
-      if (branch)
-        conditional_[branch] = branch;
-    };
-    if (auto it = conditional_.find(stmt); it != conditional_.end()) {
-      const clang::Stmt *branch = it->second;
-      for (const clang::Stmt *child : stmt->children())
-        if (child)
-          conditional_[child] = branch;
-    }
-    const clang::Expr *condition = nullptr;
-    if (const auto *test = llvm::dyn_cast<clang::IfStmt>(stmt)) {
-      condition = test->getCond();
-      under(test->getThen());
-      under(test->getElse());
-    } else if (const auto *cases = llvm::dyn_cast<clang::SwitchStmt>(stmt)) {
-      condition = cases->getCond();
-      under(cases->getBody());
-    } else if (const auto *loop = llvm::dyn_cast<clang::WhileStmt>(stmt)) {
-      under(loop->getBody());
-    } else if (const auto *loop = llvm::dyn_cast<clang::ForStmt>(stmt)) {
-      under(loop->getBody());
-    } else if (const auto *pick =
-                   llvm::dyn_cast<clang::AbstractConditionalOperator>(stmt)) {
-      under(pick->getTrueExpr());
-      under(pick->getFalseExpr());
-    } else if (const auto *op = llvm::dyn_cast<clang::BinaryOperator>(stmt);
-               op && op->isLogicalOp()) {
-      under(op->getRHS());
-    }
-    if (!condition)
-      return;
-    // What the test looks at, when the code after it depends on it.
-    bool leaves = false;
-    forEachStmt(stmt, [&](const clang::Stmt *inner) {
-      leaves = leaves || isExit(inner);
-    });
-    if (leaves)
-      tests_.emplace_back(condition, stmt->getBeginLoc());
+    conditions_.survey(stmt);
   }
 
   // The parameters a test looks at, through locals that hold one value.
@@ -508,7 +465,7 @@ private:
   // Whether the function may decide, by something else than the parameter
   // itself, whether to come here.
   bool depends(const clang::Stmt *stmt, uint32_t index) const {
-    if (conditional_.contains(stmt))
+    if (conditions_.branchOf(stmt))
       return true;
     for (const auto &[param, at] : guards_)
       if (param->getFunctionScopeIndex() != index &&
@@ -538,7 +495,7 @@ private:
                 op->getLHS()->IgnoreParens()))
           if (llvm::isa<clang::FieldDecl>(member->getMemberDecl()))
             fieldWrites_.push_back(
-                {member, op->getRHS(), conditional_.lookup(op)});
+                {member, op->getRHS(), conditions_.branchOf(op)});
       } else if (op->isAdditiveOp()) {
         offsetFrom(op->getLHS());
         offsetFrom(op->getRHS());
@@ -822,11 +779,9 @@ private:
   // belongs to, for which fn_ is null.
   const clang::NamedDecl *at_ = nullptr;
   const clang::FunctionDecl *fn_ = nullptr;
-  // Code that only runs under a condition, with the innermost branch it is
-  // in, and the parameters tested before the function goes on, with where.
-  llvm::DenseMap<const clang::Stmt *, const clang::Stmt *> conditional_;
+  Conditions conditions_;
+  // The parameters tested before the function goes on, with where.
   llvm::DenseMap<const clang::ParmVarDecl *, clang::SourceLocation> guards_;
-  std::vector<std::pair<const clang::Expr *, clang::SourceLocation>> tests_;
   // The one value of a local, or null when it has several.
   llvm::DenseMap<const clang::ValueDecl *, const clang::Expr *> values_;
   // What a local with several values held at first.

@@ -150,6 +150,11 @@ const std::vector<CheckInfo> &builtinChecks() {
        "reverse, across TUs",
        /*defaultOn=*/false,
        {}},
+      {"allocator-mismatch",
+       "Memory released by another family than allocated it (malloc and "
+       "delete, new[] and delete), across TUs",
+       /*defaultOn=*/false,
+       {}},
   };
   return checks;
 }
