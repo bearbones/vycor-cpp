@@ -671,9 +671,21 @@ void f(int x) {
 }
 struct Holder { int code = (set_error(1, outside(2)), 0); };
 struct First : Holder { First() {} First(int) {} };
+template <int N> void inherits(int n = (set_error(1, outside(N)), 0));
+template <int N> void inherits(int n) {}
+void g() {
+  inherits<2>();
+  auto lambda = [](auto value, int n = (set_error(1, outside(sizeof(value))),
+                                        0)) {};
+  lambda(1);
+}
+const char *table[] = {"plain"};
+void change(int n = (table[0] = outside(1), 0));
+void h() { change(); set_error(1, table[0]); }
 )cpp"}});
-  CHECK(lines(found) ==
-        Lines{"use.cpp:15", "use.cpp:19", "use.cpp:3", "use.cpp:5"});
+  CHECK(lines(found) == Lines{"use.cpp:15", "use.cpp:19", "use.cpp:21",
+                              "use.cpp:25", "use.cpp:31", "use.cpp:3",
+                              "use.cpp:5"});
   // The scope is what holds the text, not who uses it.
   for (const Diagnostic &d : found)
     if (mentions(d, "'outside(1)'"))
@@ -764,7 +776,14 @@ void tell(bool brief, const char *format, int n = 0) {
   else set_error(1, format, n);
 }
 void relay(const char *text) { tell(true, text); }
-void f(int x) { relay(outside(x)); }
+void with(const char *text) { tell(false, text, 1); }
+void report(const char *text) { set_error(1, text); }
+void picks(bool brief, const char *format, int n = 0) {
+  if (brief) report(format);
+  else set_error(1, format, n);
+}
+void harmless(const char *text) { picks(true, text); }
+void f(int x) { relay(outside(x)); with("%d"); harmless("hi"); }
 )cpp"}});
   CHECK(lines(found) == Lines{"use.cpp:6"});
 }

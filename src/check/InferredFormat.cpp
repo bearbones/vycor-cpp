@@ -227,6 +227,10 @@ public:
     forEachFunctionBody(context_, [&](const clang::FunctionDecl *fn) {
       forEachStmt(fn, [&](const clang::Stmt *stmt) { tableWrites(stmt); });
     });
+    forEachInitializer(context_, [&](const clang::NamedDecl *,
+                                     const clang::Expr *init) {
+      forEachStmt(init, [&](const clang::Stmt *stmt) { tableWrites(stmt); });
+    });
     forEachFunctionBody(context_, [&](const clang::FunctionDecl *fn) {
       function(fn);
     });
@@ -998,17 +1002,22 @@ private:
     while (!work.empty()) {
       const Slot &s = slots_[work.pop_back_val()];
       follow(s.overrides);
+      // What a wrapper is given belongs with its arguments: a '%' is
+      // expected, and a call without arguments is judged itself.
+      if (s.wrapper) {
+        out.literal = out.literal || s.literalText || !s.calls.empty();
+        for (uint32_t id : s.calls)
+          if (calls_[id].other && calls_[id].passed != 0 && better(calls_[id]))
+            out.text = &calls_[id];
+        continue;
+      }
       out.literal = out.literal || s.literalText;
-      // The formats a wrapper is given belong with their arguments: a '%'
-      // is expected, and a call without arguments is itself judged.
-      out.percent = out.percent || (s.literalPercent && !s.wrapper);
+      out.percent = out.percent || s.literalPercent;
       for (uint32_t id : s.calls) {
         const CallFact &call = calls_[id];
-        if (s.wrapper && call.passed == 0)
-          continue;
         if (call.other && better(call))
           out.text = &call;
-        out.percent = out.percent || (call.percent && !s.wrapper);
+        out.percent = out.percent || call.percent;
         follow(call.params);
       }
     }

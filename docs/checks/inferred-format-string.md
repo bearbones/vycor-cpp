@@ -88,7 +88,7 @@ those of a method it overrides included:
 
 When that caller is itself a wrapper, as in
 `if (brief) log(format); else log(format, n);`, only text passed to it
-with arguments and that is not a literal counts: a `%` in a literal is
+directly, with arguments and not a literal, counts: a `%` in a literal is
 expected there, and a call without arguments is reported on its own.
 
 A `static` function in a header is a separate function in each TU that

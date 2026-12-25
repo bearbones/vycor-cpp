@@ -20,6 +20,7 @@
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/Index/USRGeneration.h"
 
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallString.h"
 
 namespace vycor {
@@ -107,20 +108,20 @@ public:
   }
   bool VisitParmVarDecl(clang::ParmVarDecl *decl) {
     const auto *fn = llvm::dyn_cast<clang::FunctionDecl>(decl->getDeclContext());
-    if (fn && decl->hasDefaultArg() && !decl->hasInheritedDefaultArg() &&
-        !decl->hasUnparsedDefaultArg() && !decl->hasUninstantiatedDefaultArg())
+    if (fn && decl->hasDefaultArg() && !decl->hasUnparsedDefaultArg() &&
+        !decl->hasUninstantiatedDefaultArg())
       initializer(fn, decl->getDefaultArg());
     return true;
   }
   bool VisitLambdaExpr(clang::LambdaExpr *lambda) {
     const clang::CXXMethodDecl *op = lambda->getCallOperator();
-    if (!fn_ || !op)
+    if (!op)
       return true;
     if (const auto *generic = op->getDescribedFunctionTemplate()) {
       for (const clang::FunctionDecl *made : generic->specializations())
         if (!made->isDependentContext() && made->isThisDeclarationADefinition())
           TraverseDecl(const_cast<clang::FunctionDecl *>(made));
-    } else if (op->hasBody() && !op->isDependentContext()) {
+    } else if (fn_ && op->hasBody() && !op->isDependentContext()) {
       fn_(op);
     }
     return true;
@@ -129,13 +130,15 @@ public:
 private:
   void initializer(const clang::NamedDecl *at, const clang::Expr *init) {
     if (init_ && init && !at->getDeclContext()->isDependentContext() &&
-        !init->isTypeDependent() && !init->isValueDependent())
+        !init->isTypeDependent() && !init->isValueDependent() &&
+        seen_.insert(init).second) // a redeclaration inherits its default
       init_(at, init);
   }
 
   const clang::SourceManager &sm_;
   llvm::function_ref<void(const clang::FunctionDecl *)> fn_;
   InitializerFn init_;
+  llvm::DenseSet<const clang::Expr *> seen_;
 };
 
 } // namespace
