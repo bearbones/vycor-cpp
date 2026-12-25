@@ -145,6 +145,11 @@ const std::vector<CheckInfo> &builtinChecks() {
        "to an unrelated type, across TUs",
        /*defaultOn=*/false,
        {}},
+      {"error-pointer-mismatch",
+       "A result tested only for null that can be an error pointer, or the "
+       "reverse, across TUs",
+       /*defaultOn=*/false,
+       {}},
   };
   return checks;
 }

@@ -1,0 +1,59 @@
+{
+ "schema": 1,
+ "title": "A failure reported one way and tested for another (check error-pointer-mismatch): a function that returns null or an error pointer in one TU, callers in another that test for one kind only and dereference the result, here, in a callee, through a table of functions and behind mmap; callers that test for what is returned are not reported",
+ "sources": [
+  "provider.c",
+  "user.c"
+ ],
+ "flags": {
+  "*": [
+   "-x",
+   "c",
+   "-std=gnu11"
+  ]
+ },
+ "queries": [
+  {
+   "id": "error-pointer-mismatch",
+   "argv": [
+    "check",
+    "--checks=-all,error-pointer-mismatch",
+    "--threads",
+    "1"
+   ],
+   "expect": {
+    "exit": 1,
+    "lines": {
+     "present": [
+      "user\\.c:4:23: \\[error-pointer-mismatch\\] .* bind_crtc tests the result of crtc_create only for an error pointer, but it can be a null pointer \\(crtc_create, .*provider\\.c:11:5\\)",
+      "user\\.c:11:23: \\[error-pointer-mismatch\\] .* open_crtc tests the result of crtc_open only for a null pointer, but it can be an error pointer \\(crtc_open, .*provider\\.c:20:5\\)",
+      "user\\.c:18:23: \\[error-pointer-mismatch\\] .* map_region only for a null pointer, but it can be an error pointer \\(mmap\\)",
+      "provider\\.c:34:5: \\[error-pointer-mismatch\\] .* port_select returns an error pointer, but port_caps, which calls it through 'select', tests .* at .*user\\.c:25:21 and then dereferences it at .*provider\\.c:30:51"
+     ],
+     "absent": [
+      "_fixed"
+     ]
+    }
+   }
+  },
+  {
+   "id": "off-by-default",
+   "argv": [
+    "check",
+    "--threads",
+    "1"
+   ],
+   "expect": {
+    "exit": 0,
+    "lines": {
+     "present": [
+      "no issues found"
+     ],
+     "absent": [
+      "error-pointer"
+     ]
+    }
+   }
+  }
+ ]
+}

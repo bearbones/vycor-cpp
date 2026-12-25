@@ -92,6 +92,7 @@ and skipped on resume. The journal holds a lock at
 journal. Individual checks document when they require fresh parses; enabling
 one of them (`abi-layout-divergence`, `callback-under-lock`, `isa-leak`, the
 noexcept checks, `exception-boundary-escape`, `inferred-format-string`,
+`error-pointer-mismatch`,
 `void-context-type-mismatch`) turns
 the journal off for the run.
 

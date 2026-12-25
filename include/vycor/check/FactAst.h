@@ -47,8 +47,9 @@ public:
   // The identity a declaration has in every TU: its USR. The USR of an
   // internal-linkage one holds only its file's base name: the file is
   // appended, and for a function or variable of a header the main file, as
-  // each TU has its own. "" when it has none. The text lives as long as
-  // this does.
+  // each TU has its own. The file is also appended for a member of a struct
+  // a C source file defines, but not for the struct, which other files can
+  // declare. "" when it has none. The text lives as long as this does.
   llvm::StringRef key(const clang::Decl *decl);
   // "file:line:col" of the expansion location, the file absolute.
   std::string at(clang::SourceLocation loc) const;
