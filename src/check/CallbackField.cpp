@@ -92,6 +92,15 @@ public:
       if (!key.empty() && functions_.insert(key).second)
         function(fn);
     });
+    forEachInitializer(context_, [&](const clang::NamedDecl *at,
+                                     const clang::Expr *init) {
+      start(at);
+      forEachStmt(init, [&](const clang::Stmt *stmt) {
+        if (const auto *member = llvm::dyn_cast<clang::MemberExpr>(stmt);
+            member && isCallbackField(member->getMemberDecl()))
+          fieldRead(member);
+      });
+    });
   }
 
 private:
@@ -126,6 +135,8 @@ private:
     if (const auto *op = llvm::dyn_cast<clang::UnaryOperator>(arg);
         op && op->getOpcode() == clang::UO_AddrOf)
       arg = op->getSubExpr()->IgnoreParens();
+    else if (!arg->getType()->isArrayType())
+      return nullptr; // a member's value
     while (const auto *member = llvm::dyn_cast<clang::MemberExpr>(arg)) {
       if (member->isArrow())
         return objectOf(member->getBase());
@@ -158,9 +169,11 @@ private:
     return pointer && pointer->getPointeeType()->isRecordType();
   }
 
-  void function(const clang::FunctionDecl *fn) {
-    fn_ = fn;
+  void start(const clang::NamedDecl *at) {
+    at_ = at;
+    fn_ = llvm::dyn_cast<clang::FunctionDecl>(at);
     objects_.clear();
+    results_.clear();
     handled_.clear();
     writes_.clear();
     order_.clear();
@@ -168,6 +181,10 @@ private:
     kept_.clear();
     returns_.clear();
     conditions_.clear();
+  }
+
+  void function(const clang::FunctionDecl *fn) {
+    start(fn);
     if (const auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(fn);
         method && method->isInstance() &&
         std::any_of(method->getParent()->field_begin(),
@@ -204,6 +221,8 @@ private:
     forEachStmt(fn, [&](const clang::Stmt *stmt) { otherUses(stmt); });
     for (const clang::ValueDecl *var : order_)
       emit(objects_[var]);
+    for (const auto &[from, object] : results_)
+      result(from, object);
     for (const auto &[from, only] : returns_) {
       out_.num(kReturns);
       out_.str(names_.key(fn_));
@@ -247,15 +266,7 @@ private:
           assign(*object, op->getRHS());
           handled(op->getLHS());
         }
-        // *p = value: every member.
-        if (const auto *deref = llvm::dyn_cast<clang::UnaryOperator>(
-                op->getLHS()->IgnoreParens());
-            deref && deref->getOpcode() == clang::UO_Deref) {
-          if (Object *object = objectOf(deref->getSubExpr()))
-            object->whole = true;
-          else
-            keep(deref->getSubExpr(), "", 0);
-        }
+        replaced(op->getLHS());
       } else if (op->isComparisonOp() || op->isLogicalOp()) {
         for (const clang::Expr *side : {op->getLHS(), op->getRHS()})
           if (objectOf(side))
@@ -270,6 +281,9 @@ private:
           !writes_.contains(member))
         fieldRead(member);
     } else if (const auto *call = llvm::dyn_cast<clang::CallExpr>(stmt)) {
+      if (const auto *op = llvm::dyn_cast<clang::CXXOperatorCallExpr>(call);
+          op && op->getOperator() == clang::OO_Equal)
+        replaced(op->getArg(0));
       readCall(call);
     } else if (const auto *ret = llvm::dyn_cast<clang::ReturnStmt>(stmt)) {
       if (const clang::Expr *value = ret->getRetValue())
@@ -290,9 +304,39 @@ private:
     }
   }
 
+  // *p = value: every member.
+  void replaced(const clang::Expr *target) {
+    const auto *deref =
+        llvm::dyn_cast<clang::UnaryOperator>(target->IgnoreParens());
+    if (!deref || deref->getOpcode() != clang::UO_Deref)
+      return;
+    if (Object *object = objectOf(deref->getSubExpr()))
+      object->whole = true;
+    else
+      keep(deref->getSubExpr(), "", 0);
+  }
+
+  // What make() returned, in make()->close = f.
+  Object *resultOf(const clang::Expr *pointer) {
+    if (!llvm::isa<clang::CallExpr>(stripCasts(pointer)) || indirect(pointer))
+      return nullptr;
+    const std::string from = sourceOf(pointer);
+    return from.empty() || from == kUncleared ? nullptr : &results_[from];
+  }
+
+  // A call that does not say which function it reaches.
+  static bool indirect(const clang::Expr *value) {
+    const auto *call = llvm::dyn_cast<clang::CallExpr>(stripCasts(value));
+    return call && (!calleeOf(call) || isDispatched(call));
+  }
+
   void set(const clang::MemberExpr *member) {
     const std::string key = names_.key(member->getMemberDecl()).str();
     if (Object *object = objectOf(member->getBase())) {
+      object->members.insert(key);
+      return;
+    }
+    if (Object *object = resultOf(member->getBase())) {
       object->members.insert(key);
       return;
     }
@@ -312,12 +356,24 @@ private:
     if (llvm::isa<clang::UnaryOperator>(pointer) ||
         !pointsToRecord(pointer->getType()))
       return; // &variable
+    if (Object *object = resultOf(pointer)) {
+      if (callee.empty())
+        object->whole = true;
+      else
+        object->handedTo.emplace(callee.str(), index);
+      return;
+    }
     if (const std::string key = recordKey(recordBehind(pointer->getType()));
         !key.empty())
       kept_.insert({key, callee.str(), index});
   }
 
   void returned(const clang::Expr *value) {
+    if (fn_->getReturnType()->isBooleanType()) {
+      if (objectOf(value))
+        handled(value);
+      return;
+    }
     if (Object *object = objectOf(value)) {
       object->returned = true;
       handled(value);
@@ -352,23 +408,33 @@ private:
     return names_.key(callee).str();
   }
 
-  // Whether the flags of a kernel allocation have __GFP_ZERO, or are the
-  // caller's.
+  // Whether the flags of a kernel allocation, its second argument, have
+  // __GFP_ZERO, or are in a variable that may.
   bool mayClear(const clang::CallExpr *call) const {
+    return call->getNumArgs() < 2 || namesZero(call->getArg(1));
+  }
+
+  bool namesZero(const clang::Expr *flags, unsigned depth = 0) const {
     const clang::SourceManager &sm = context_.getSourceManager();
     bool clears = false;
-    for (unsigned i = 1; i < call->getNumArgs(); ++i)
-      forEachStmt(call->getArg(i), [&](const clang::Stmt *inner) {
-        if (const auto *ref = llvm::dyn_cast<clang::DeclRefExpr>(inner))
-          clears = clears || llvm::isa<clang::ParmVarDecl>(ref->getDecl()) ||
+    forEachStmt(flags, [&](const clang::Stmt *inner) {
+      if (const auto *ref = llvm::dyn_cast<clang::DeclRefExpr>(inner)) {
+        const auto *var = llvm::dyn_cast<clang::VarDecl>(ref->getDecl());
+        if (var && var->getType().isConstQualified() && var->hasInit() &&
+            depth < 4)
+          clears = clears || namesZero(var->getInit(), depth + 1);
+        else
+          clears = clears || var ||
                    ref->getDecl()->getNameAsString().find("ZERO") !=
                        std::string::npos;
-        for (clang::SourceLocation loc = inner->getBeginLoc();
-             loc.isMacroID() && !clears; loc = sm.getImmediateMacroCallerLoc(loc))
-          clears = clang::Lexer::getImmediateMacroName(loc, sm,
-                                                       context_.getLangOpts())
-                       .contains("ZERO");
-      });
+      }
+      clears = clears || llvm::isa<clang::MemberExpr>(inner);
+      for (clang::SourceLocation loc = inner->getBeginLoc();
+           loc.isMacroID() && !clears; loc = sm.getImmediateMacroCallerLoc(loc))
+        clears = clang::Lexer::getImmediateMacroName(loc, sm,
+                                                     context_.getLangOpts())
+                     .contains("ZERO");
+    });
     return clears;
   }
 
@@ -458,7 +524,7 @@ private:
     reads_.insert(key);
     out_.num(kRead);
     out_.str(key);
-    out_.str(fn_->getQualifiedNameAsString());
+    out_.str(at_->getQualifiedNameAsString());
     out_.str(names_.at(member->getMemberLoc()));
   }
 
@@ -469,7 +535,7 @@ private:
       return;
     std::vector<const clang::FieldDecl *> members;
     for (const clang::FieldDecl *field : decl->fields())
-      if (isCallbackField(field) && !field->hasInClassInitializer())
+      if (isCallbackField(field)) // malloc runs no initializer either
         members.push_back(field);
     out_.num(kRecord);
     out_.str(key);
@@ -494,6 +560,15 @@ private:
     }
     std::string from;
     for (const clang::Expr *value : object.values) {
+      if (indirect(value)) { // whichever factory it came from
+        keptMembers_.insert(object.members.begin(), object.members.end());
+        const std::string key =
+            recordKey(recordBehind(object.var->getType()));
+        if (object.whole || object.escapes)
+          kept_.insert({key, "", 0});
+        for (const auto &[callee, index] : object.handedTo)
+          kept_.insert({key, callee, index});
+      }
       from = sourceOf(value);
       if (object.returned)
         returns_.insert({from, !object.touched && !object.escapes});
@@ -588,9 +663,11 @@ private:
   clang::ASTContext &context_;
   FactNames names_;
   FactWriter &out_;
-  const clang::FunctionDecl *fn_ = nullptr;
+  const clang::NamedDecl *at_ = nullptr;
+  const clang::FunctionDecl *fn_ = nullptr; // null in an initializer
   llvm::DenseMap<const clang::ValueDecl *, Object> objects_;
   std::vector<const clang::ValueDecl *> order_;
+  std::map<std::string, Object> results_; // by the function they are from
   // What is done to objects no local pointer names.
   std::set<std::string> keptMembers_;
   std::set<std::tuple<std::string, std::string, uint32_t>> kept_;
@@ -641,19 +718,23 @@ public:
     settleAllocators();
     settleSettings();
     settleKept();
-    // One function has a fact in every TU that includes its header.
-    std::map<std::pair<llvm::StringRef, llvm::StringRef>,
+    // One function has a fact in every TU that includes its header. Two
+    // instances of a template at one place can set different members.
+    std::map<std::tuple<llvm::StringRef, llvm::StringRef, bool,
+                        std::set<llvm::StringRef>>,
              std::vector<const Factory *>>
         factories;
     for (const Factory &factory : factories_)
       if (allocators_.count(factory.allocator.str()))
-        factories[{factory.site, factory.record}].push_back(&factory);
+        factories[{factory.site, factory.record, factory.set.whole,
+                   factory.set.members}]
+            .push_back(&factory);
     // The members each leaves unset, and how many set each.
     std::map<llvm::StringRef, std::pair<unsigned, unsigned>> peers;
     std::vector<std::pair<const Factory *, Member>> unset;
     for (const auto &[at, copies] : factories) {
       const Setting set = everythingSet(copies);
-      auto members = records_.find(at.second);
+      auto members = records_.find(std::get<1>(at));
       if (set.whole || members == records_.end())
         continue;
       for (const Member &member : members->second) {
@@ -665,10 +746,12 @@ public:
           unset.push_back({copies.front(), member});
       }
     }
+    std::set<std::pair<llvm::StringRef, llvm::StringRef>> reported;
     for (const auto &[factory, member] : unset) {
       const auto reader = reads_.find(member.key);
       if (reader == reads_.end() || kept_.members.count(member.key) ||
-          keptWhole_.count(factory->record))
+          keptWhole_.count(factory->record) ||
+          !reported.insert({factory->site, member.key}).second)
         continue;
       report(*factory, member, reader->second, peers[member.key],
              diagnostics);
@@ -759,12 +842,15 @@ private:
       case kKept: {
         const uint64_t members = in.num();
         for (uint64_t i = 0; i < members && in.ok(); ++i)
-          kept_.members.insert(in.str());
+          if (const llvm::StringRef member = in.str(); in.ok())
+            kept_.members.insert(member);
         const uint64_t handed = in.num();
         for (uint64_t i = 0; i < handed && in.ok(); ++i) {
           const llvm::StringRef record = in.str();
           const llvm::StringRef callee = in.str();
           const uint32_t param = in.u32();
+          if (!in.ok())
+            return;
           if (callee.empty())
             keptWhole_.insert(record);
           else

@@ -2138,6 +2138,68 @@ Bad *bad() { Bad *t = new Bad; t->other(); if (!ok()) { delete t; return nullptr
   CHECK(lines(found) == Lines{"a.cpp:19"});
 }
 
+TEST_CASE("callback-field: which factory a caller finishes",
+          "[check][callback-field]") {
+  const std::string start = R"cpp(
+#include <cstdio>
+#include <cstdlib>
+struct Ops { int id; void (*cb)(); };
+void f(); void fill(Ops *o) { o->cb = f; }
+void run(Ops *o) { o->cb(); }
+Ops *good() { Ops *o = new Ops; o->id = 1; return o; }
+)cpp";
+  const std::string bad =
+      "Ops *bad() { Ops *o = new Ops; printf(\"%d\", o->id); return o; }\n";
+  const auto find = [&](const std::string &code) {
+    return lines(callbackFields({{"a.cpp", start + code}}));
+  };
+  // Only the factory that is finished.
+  CHECK(find(bad + "void g() { good()->cb = f; }") == Lines{"a.cpp:8"});
+  CHECK(find(bad + "void g() { fill(good()); }") == Lines{"a.cpp:8"});
+  CHECK(find("extern const Ops standard;\n"
+             "void g() { Ops *o = good(); *o = standard; }") == Lines{});
+  // Reached through a pointer or a virtual function: any.
+  CHECK(find("Ops *(*make)() = good;\n"
+             "void g() { Ops *o = make(); o->cb = f; }") == Lines{});
+  CHECK(find("struct Base { virtual Ops *make() = 0; };\n"
+             "struct Mine : Base { Ops *make() override { Ops *o = new Ops; "
+             "o->id = 1; return o; } };\n"
+             "void g(Base &b) { Ops *o = b.make(); fill(o); good()->cb = f; "
+             "}") == Lines{});
+  CHECK(find("bool h() { Ops *o = new Ops; o->id = 2; return o; }\n"
+             "void g() { fill(good()); }") == Lines{});
+}
+
+TEST_CASE("callback-field: templates, initializers and allocation flags",
+          "[check][callback-field]") {
+  const std::string make = R"cpp(
+#include <cstdlib>
+struct Ops { int id; void (*cb)() = nullptr; };
+void f();
+template <bool Set> Ops *make() {
+  Ops *o = (Ops *)malloc(sizeof(Ops)); if constexpr (Set) o->cb = f; o->id = 1; return o; }
+)cpp";
+  const std::string read = "auto read = make<false>()->cb;\n";
+  CHECK(lines(callbackFields({{"a.cpp", make + read + "Ops *t = make<true>();"}})) ==
+        Lines{"a.cpp:6"});
+  CHECK(lines(callbackFields({{"a.cpp", make + "Ops *t = make<true>();" + read}})) ==
+        Lines{"a.cpp:6"});
+  const auto found = callbackFields({{"k.c", R"cpp(
+#define GFP_KERNEL 1u
+#define __GFP_ZERO 2u
+void *kmalloc(unsigned long, unsigned); void *kmalloc_node(unsigned long, unsigned, int);
+struct ops { int id; void (*cb)(void); };
+void run(struct ops *o) { o->cb(); }
+struct ops *by_const(void) { const unsigned flags = GFP_KERNEL | __GFP_ZERO;
+  struct ops *o = kmalloc(sizeof *o, flags); o->id = 1; return o; }
+struct ops *by_node(int node) {
+  struct ops *o = kmalloc_node(sizeof *o, GFP_KERNEL, node); o->id = 1; return o; }
+struct ops *by_variable(int z) { unsigned flags = GFP_KERNEL; if (z) flags |= __GFP_ZERO;
+  struct ops *o = kmalloc(sizeof *o, flags); o->id = 1; return o; }
+)cpp"}});
+  CHECK(lines(found) == Lines{"k.c:10"});
+}
+
 TEST_CASE("callback-field: two C files with a struct of one name",
           "[check][callback-field]") {
   const auto found = callbackFields({{"a.c", R"cpp(#include <stdlib.h>
