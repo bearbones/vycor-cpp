@@ -1,0 +1,54 @@
+{
+ "schema": 1,
+ "title": "Objects handed through a void * to a function in another TU that casts them to an unrelated type (check void-context-type-mismatch): beside a handler given to a registrar that stores both, as a pthread_create argument, and in a direct call; the right type, a type that starts with the expected one, and a null pointer are not reported",
+ "sources": [
+  "core.cpp",
+  "probe.cpp"
+ ],
+ "queries": [
+  {
+   "id": "void-context-type-mismatch",
+   "argv": [
+    "check",
+    "--checks=-all,void-context-type-mismatch",
+    "--threads",
+    "1"
+   ],
+   "expect": {
+    "exit": 1,
+    "lines": {
+     "present": [
+      "probe\\.cpp:8:3: \\[void-context-type-mismatch\\] .* probe passes a 'net_device \\*' as the context of on_receive, which casts it to 'engine \\*' at .*core\\.cpp:28:18\\.",
+      "probe\\.cpp:17:3: \\[void-context-type-mismatch\\] .* start passes a 'net_device \\*' as the context of poll, which casts it to 'engine \\*'",
+      "probe\\.cpp:22:3: \\[void-context-type-mismatch\\] .* teardown passes a 'net_device \\*' to release, which casts it to 'engine \\*'"
+     ],
+     "absent": [
+      "on_transmit",
+      "on_header",
+      "probe_fixed",
+      "passes a 'engine"
+     ]
+    }
+   }
+  },
+  {
+   "id": "off-by-default",
+   "argv": [
+    "check",
+    "--threads",
+    "1"
+   ],
+   "expect": {
+    "exit": 0,
+    "lines": {
+     "present": [
+      "no issues found"
+     ],
+     "absent": [
+      "void-context"
+     ]
+    }
+   }
+  }
+ ]
+}

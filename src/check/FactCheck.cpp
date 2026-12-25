@@ -18,6 +18,7 @@
 #include "vycor/check/GlobalIndex.h"
 #include "vycor/check/Indexer.h"
 #include "vycor/check/InferredFormat.h"
+#include "vycor/check/VoidContext.h"
 
 #include "clang/AST/ASTContext.h"
 #include "clang/Basic/SourceManager.h"
@@ -152,6 +153,8 @@ const std::vector<FactCheck> &factChecks() {
   static const std::vector<FactCheck> checks = {
       {"inferred-format-string", collectInferredFormatFacts,
        analyzeInferredFormats},
+      {"void-context-type-mismatch", collectVoidContextFacts,
+       analyzeVoidContexts},
   };
   return checks;
 }

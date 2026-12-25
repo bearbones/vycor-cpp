@@ -346,6 +346,7 @@ Severity checkSeverity(const std::string &check) {
       {"unsynchronized-shared-global", Severity::Warning},
       {"lock-order-inversion", Severity::Warning},
       {"inferred-format-string", Severity::Warning},
+      {"void-context-type-mismatch", Severity::Warning},
   };
   auto it = table.find(check);
   return it == table.end() ? Severity::Warning : it->second;
