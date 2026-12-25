@@ -1300,9 +1300,9 @@ int copied_wrong(struct s *to) {
 TEST_CASE("error-pointer: dereferenced by a callee or through a member",
           "[check][error-pointer]") {
   const auto found = errorPointers(
-      {{"err.h", kErrHeader}, {"a.c", R"cpp(#include "err.h"
+      {{"err.h", kErrHeader + "struct dev { struct s *crtc, *optional; };\n"}, {"a.c", R"cpp(#include "err.h"
 
-struct dev { struct s *crtc; struct s *optional; };
+
 struct s *null_or(int); void reads(struct s *); void looks(struct s *);
 void hands_on(struct s *); void writes(int *);
 int bind(struct dev *d) {
@@ -1321,7 +1321,7 @@ void g(void) { struct s *p = null_or(1); if (IS_ERR(p)) return; looks(p); }
 )cpp"},
        {"b.c", R"cpp(#include "err.h"
 static struct s one;
-struct dev { struct s *crtc; struct s *optional; };
+
 struct s *null_or(int n) { if (n) return NULL; return &one; }
 void reads(struct s *p) { p->x = 1; }
 void hands_on(struct s *p) { reads(p); }
@@ -1430,6 +1430,23 @@ int g5(struct dev *d) { if (!d->on) return 0; return d->r->x; }
 int g6(struct dev *d) { struct s *p = null_or(1); d->r = p; if (IS_ERR(p)) return 1; d->on = 1; return 0; }
 int gate(struct s *p, int n) { if (!n) return 0; return p->x; }
 int g7(void) { struct s *p = null_or(1); if (IS_ERR(p)) return 0; return gate(p, p != 0); }
+)cpp"}});
+  CHECK(lines(found) == Lines{});
+}
+
+TEST_CASE("error-pointer: two C files with a struct of one name",
+          "[check][error-pointer]") {
+  const auto found = errorPointers(
+      {{"err.h", kErrHeader + "struct s *null_or(int);\n"},
+       {"a.c", R"cpp(#include "err.h"
+struct ctx { struct s *p; };
+int store(struct ctx *c) { c->p = null_or(1); if (IS_ERR(c->p)) return 1; return 0; }
+)cpp"},
+       {"b.c", R"cpp(#include "err.h"
+struct ctx { struct s *p; };
+struct s one;
+struct s *null_or(int n) { if (n) return NULL; return &one; }
+int show(struct ctx *c) { return c->p->x; }
 )cpp"}});
   CHECK(lines(found) == Lines{});
 }

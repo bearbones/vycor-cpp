@@ -37,7 +37,12 @@ llvm::StringRef FactNames::key(const clang::Decl *decl) {
     return it->second;
   std::string text(usr);
   const auto *named = llvm::dyn_cast<clang::NamedDecl>(decl);
-  if (named && !named->isExternallyVisible()) {
+  // Two C files can each define their own struct of one name.
+  const auto *field = llvm::dyn_cast<clang::FieldDecl>(decl);
+  const bool ownStruct = field && !context_.getLangOpts().CPlusPlus &&
+                         sm_.isWrittenInMainFile(
+                             sm_.getExpansionLoc(field->getLocation()));
+  if (named && (ownStruct || !named->isExternallyVisible())) {
     const clang::FileID file =
         sm_.getFileID(sm_.getExpansionLoc(decl->getLocation()));
     const auto add = [&](clang::FileID id) {
@@ -48,7 +53,7 @@ llvm::StringRef FactNames::key(const clang::Decl *decl) {
     // Each TU has its own copy of a static function a header defines, and
     // macros can make them differ. A type is the same in all of them.
     if (file != sm_.getMainFileID() && !llvm::isa<clang::TypeDecl>(decl) &&
-        !llvm::isa<clang::FieldDecl>(decl))
+        !field)
       add(sm_.getMainFileID());
   }
   it->second = llvm::StringRef(text).copy(text_);
