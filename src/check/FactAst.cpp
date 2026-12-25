@@ -311,4 +311,26 @@ const clang::Expr *stripCasts(const clang::Expr *expr) {
   return expr;
 }
 
+bool isDispatched(const clang::CallExpr *call) {
+  const auto *method =
+      llvm::dyn_cast_or_null<clang::CXXMethodDecl>(calleeOf(call));
+  if (!method || !method->isVirtual() ||
+      method->hasAttr<clang::FinalAttr>() ||
+      method->getParent()->hasAttr<clang::FinalAttr>())
+    return false;
+  const auto *member =
+      llvm::dyn_cast<clang::MemberExpr>(call->getCallee()->IgnoreParenCasts());
+  return !member || !member->hasQualifier(); // x.Base::f() names one function
+}
+
+bool isExit(const clang::Stmt *stmt) {
+  if (const auto *call = llvm::dyn_cast<clang::CallExpr>(stmt)) {
+    const clang::FunctionDecl *callee = calleeOf(call);
+    return callee && callee->isNoReturn();
+  }
+  return llvm::isa<clang::ReturnStmt, clang::GotoStmt, clang::IndirectGotoStmt,
+                   clang::BreakStmt, clang::ContinueStmt, clang::CXXThrowExpr>(
+      stmt);
+}
+
 } // namespace vycor

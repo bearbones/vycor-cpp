@@ -42,7 +42,8 @@ say what it is.
 
 ## Which function receives an object
 
-- **A direct call:** the object is the argument.
+- **A direct call:** the object is the argument. A virtual call that an
+  override may answer is not followed.
 - **A registration:** a call passes the function and the object together.
   The library functions that do this are known (`pthread_create`, `qsort`,
   `bsearch`, `sqlite3_exec`, the kernel's `request_irq` family and a few
@@ -67,7 +68,7 @@ Two types can share an address, and are not reported, when
   reported: the cast from `void *` does not adjust the pointer;
 - both start with a member of the same name and type (a common header);
 - either is raw storage: an array of bytes at its start makes up at least
-  half of it;
+  half of it, or it has no members, as the unit an allocator counts in;
 - the definition of one of them is not known: no TU that casts, passes or
   takes it as a parameter in its own source file sees the definition.
 

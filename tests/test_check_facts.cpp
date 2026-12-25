@@ -1085,6 +1085,57 @@ void all(A *a, B *b) {
   CHECK(lines(found) == Lines{"use.cpp:13", "use.cpp:29", "use.cpp:31"});
 }
 
+TEST_CASE("void-context: calls that are and are not direct",
+          "[check][void-context]") {
+  const auto found = contexts({{"use.cpp", R"cpp(
+struct A { int x; }; struct B { long y; };
+void take_a(void *p) { static_cast<A *>(p)->x = 1; }
+void take_b(void *p) { static_cast<B *>(p)->y = 1; }
+struct Base { virtual void use(void *p) { static_cast<A *>(p)->x = 1; } };
+struct Derived : Base { void use(void *p) override { take_b(p); } };
+struct Runs { void operator()(void *p) const { static_cast<A *>(p)->x = 1; } };
+struct Made { explicit Made(void *p) { static_cast<A *>(p)->x = 1; } };
+void again(void *p, bool more) { take_a(p); if (more) take_a(p); }
+void f(Base &base, B *b) {
+  base.use(b);
+  base.Base::use(b);
+  Runs{}(b);
+  Made made(b);
+  again(b, false);
+}
+)cpp"}});
+  CHECK(lines(found) ==
+        Lines{"use.cpp:12", "use.cpp:13", "use.cpp:14", "use.cpp:15"});
+}
+
+TEST_CASE("void-context: what does not fix a type or a value",
+          "[check][void-context]") {
+  const auto found = contexts({{"use.cpp", R"cpp(
+struct A { int x; }; struct B { long y; };
+void take_a(void *p) { static_cast<A *>(p)->x = 1; }
+void take_b(void *p) { static_cast<B *>(p)->y = 1; }
+struct Hook { void (*run)(void *); void *context; void *indirect; };
+void fire(Hook *h) { h->run(h->context); }
+void fire_at(Hook *h) { h->run(*static_cast<A **>(h->indirect)); }
+void apart(Hook *h, B *b, bool c) { if (c) h->run = take_a; else h->context = b; }
+void at(Hook *h, A **a) { h->run = take_a; h->indirect = a; }
+void tagged(void *p, int kind) { if (!kind) throw 1; static_cast<A *>(p)->x = 1; }
+void before(void *p) { A *a = static_cast<A *>(p); --a; a->x = 1; }
+void moved(void *p) { A *a = static_cast<A *>(p); a -= 1; a->x = 1; }
+void reg(void (*run)(void *), void *context) { run(context); }
+void (*handler)(void *) = take_b;
+void later(B *b) { reg(handler, b); handler = take_a; }
+struct Small { int data; }; struct Big { int data[32]; };
+void big(void *p) { static_cast<Big *>(p)->data[31] = 1; }
+struct alignas(16) Unit {};
+void give_back(void *p, unsigned long n);
+void release(void *p) { give_back(static_cast<Unit *>(p), 1); }
+void g(B *b) { release(b); }
+void f(B *b, Small *small) { tagged(b, 0); before(b); moved(b); big(small); }
+)cpp"}});
+  CHECK(lines(found) == Lines{"use.cpp:22"}); // big(small)
+}
+
 TEST_CASE("void-context: a type another TU defines",
           "[check][void-context]") {
   const auto found = contexts(

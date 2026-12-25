@@ -203,7 +203,9 @@ private:
     if (key.empty() || !layouts_.insert(key).second)
       return;
     std::vector<std::string> inside;
-    bool raw = false;
+    // A type without members is a unit of storage: nothing is read as it.
+    const auto *cxx = llvm::dyn_cast<clang::CXXRecordDecl>(record);
+    bool raw = cxx ? cxx->isEmpty() : record->field_empty();
     std::string first;
     llvm::DenseSet<const clang::RecordDecl *> seen;
     atOffsetZero(record, inside, raw, first, seen);
@@ -252,7 +254,7 @@ private:
       const clang::QualType element = context_.getBaseElementType(written);
       if (first.empty())
         first = field->getNameAsString() + ":" +
-                element.getCanonicalType().getUnqualifiedType().getAsString();
+                written.getCanonicalType().getUnqualifiedType().getAsString();
       if (element->isCharType() || element->isStdByteType()) {
         raw = raw || (written->isArrayType() && size * 2 >= layout.getSize());
         continue;
@@ -331,9 +333,6 @@ private:
 
   const clang::MemberExpr *fieldIn(const clang::Expr *expr) const {
     expr = resolve(expr);
-    if (const auto *op = llvm::dyn_cast_or_null<clang::UnaryOperator>(expr);
-        op && op->getOpcode() == clang::UO_Deref)
-      expr = resolve(op->getSubExpr());
     const auto *member = llvm::dyn_cast_or_null<clang::MemberExpr>(expr);
     return member && llvm::isa<clang::FieldDecl>(member->getMemberDecl())
                ? member
@@ -378,7 +377,7 @@ private:
   struct Assignment {
     const clang::MemberExpr *field;
     const clang::Expr *value;
-    bool conditional;
+    const clang::Stmt *branch; // null when always reached
   };
 
   void start(const clang::NamedDecl *at, const clang::FunctionDecl *fn) {
@@ -391,6 +390,7 @@ private:
     conditional_.clear();
     guards_.clear();
     tests_.clear();
+    firsts_.clear();
   }
 
   void function(const clang::FunctionDecl *fn) {
@@ -414,21 +414,23 @@ private:
     if (const auto *decls = llvm::dyn_cast<clang::DeclStmt>(stmt))
       for (const clang::Decl *decl : decls->decls())
         if (const auto *var = llvm::dyn_cast<clang::VarDecl>(decl))
-          if (var->hasInit())
+          if (var->hasInit() && var->hasLocalStorage())
             values_.try_emplace(var, var->getInit());
     const auto change = [&](const clang::Expr *target,
                             const clang::Expr *value) {
       const clang::VarDecl *var = variableIn(target);
-      if (!var)
-        return;
+      if (!var || !var->hasLocalStorage())
+        return; // others are written elsewhere too
       if (llvm::isa<clang::ParmVarDecl>(var)) {
         changed_.insert(var);
         return;
       }
       // A second value leaves the variable unknown.
       auto [it, added] = values_.try_emplace(var, value);
-      if (!added)
+      if (!added && it->second) {
+        firsts_.try_emplace(var, it->second);
         it->second = nullptr;
+      }
     };
     forEachWrite(stmt, change);
     if (const auto *op = llvm::dyn_cast<clang::BinaryOperator>(stmt)) {
@@ -446,11 +448,14 @@ private:
   void conditions(const clang::Stmt *stmt) {
     const auto under = [&](const clang::Stmt *branch) {
       if (branch)
-        conditional_.insert(branch);
+        conditional_[branch] = branch;
     };
-    if (conditional_.contains(stmt))
+    if (auto it = conditional_.find(stmt); it != conditional_.end()) {
+      const clang::Stmt *branch = it->second;
       for (const clang::Stmt *child : stmt->children())
-        under(child);
+        if (child)
+          conditional_[child] = branch;
+    }
     const clang::Expr *condition = nullptr;
     if (const auto *test = llvm::dyn_cast<clang::IfStmt>(stmt)) {
       condition = test->getCond();
@@ -476,7 +481,7 @@ private:
     // What the test looks at, when the code after it depends on it.
     bool leaves = false;
     forEachStmt(stmt, [&](const clang::Stmt *inner) {
-      leaves = leaves || llvm::isa<clang::ReturnStmt, clang::GotoStmt>(inner);
+      leaves = leaves || isExit(inner);
     });
     if (leaves)
       tests_.emplace_back(condition, stmt->getBeginLoc());
@@ -515,8 +520,16 @@ private:
 
   void read(const clang::Stmt *stmt) {
     if (const auto *call = llvm::dyn_cast<clang::CallExpr>(stmt)) {
-      if (!llvm::isa<clang::CXXOperatorCallExpr>(call))
-        readCall(call);
+      if (const clang::FunctionDecl *callee = calleeOf(call)) {
+        if (!isDispatched(call))
+          readCall(call, callee, argumentsOf(call, callee));
+      } else {
+        callThroughPointer(call, {call->getArgs(), call->getNumArgs()});
+      }
+    } else if (const auto *made =
+                   llvm::dyn_cast<clang::CXXConstructExpr>(stmt)) {
+      readCall(made, made->getConstructor(),
+               {made->getArgs(), made->getNumArgs()});
     } else if (const auto *cast = llvm::dyn_cast<clang::CastExpr>(stmt)) {
       readCast(cast);
     } else if (const auto *op = llvm::dyn_cast<clang::BinaryOperator>(stmt)) {
@@ -525,11 +538,16 @@ private:
                 op->getLHS()->IgnoreParens()))
           if (llvm::isa<clang::FieldDecl>(member->getMemberDecl()))
             fieldWrites_.push_back(
-                {member, op->getRHS(), conditional_.contains(op)});
+                {member, op->getRHS(), conditional_.lookup(op)});
       } else if (op->isAdditiveOp()) {
         offsetFrom(op->getLHS());
         offsetFrom(op->getRHS());
+      } else if (op->isCompoundAssignmentOp()) {
+        moved(op->getLHS());
       }
+    } else if (const auto *op = llvm::dyn_cast<clang::UnaryOperator>(stmt)) {
+      if (op->isIncrementDecrementOp())
+        moved(op->getSubExpr());
     } else if (const auto *index =
                    llvm::dyn_cast<clang::ArraySubscriptExpr>(stmt)) {
       const auto *at = llvm::dyn_cast<clang::IntegerLiteral>(
@@ -547,6 +565,13 @@ private:
       return;
     if (const auto param = ownParameter(expr))
       casts_[*param].unclear = true;
+  }
+
+  // A *a = (A *)p; --a;
+  void moved(const clang::Expr *target) {
+    if (const clang::VarDecl *var = variableIn(target))
+      if (auto it = firsts_.find(var); it != firsts_.end())
+        offsetFrom(it->second);
   }
 
   void readCast(const clang::CastExpr *cast) {
@@ -591,14 +616,8 @@ private:
     out_.str(names_.at(loc));
   }
 
-  void readCall(const clang::CallExpr *call) {
-    const llvm::ArrayRef<const clang::Expr *> args(call->getArgs(),
-                                                   call->getNumArgs());
-    const clang::FunctionDecl *callee = calleeOf(call);
-    if (!callee) {
-      callThroughPointer(call, args);
-      return;
-    }
+  void readCall(const clang::Expr *call, const clang::FunctionDecl *callee,
+                llvm::ArrayRef<const clang::Expr *> args) {
     const llvm::StringRef key = names_.key(callee);
     if (key.empty())
       return;
@@ -616,9 +635,7 @@ private:
           type(from);
           caller(call->getBeginLoc());
         } else if (const auto param = ownParameter(args[i])) {
-          if (depends(call, *param)) {
-            casts_.try_emplace(*param); // no contract unless a cast makes one
-          } else {
+          if (!depends(call, *param)) {
             out_.num(kHandsOn);
             out_.str(names_.key(fn_));
             out_.num(*param);
@@ -724,8 +741,10 @@ private:
             !same(run.field->getBase(), context.field->getBase()))
           continue;
         const bool oneContext = alone(context);
-        if ((oneRun && oneContext) || (oneRun && !run.conditional) ||
-            (oneContext && !context.conditional))
+        const bool together = run.branch == context.branch || !run.branch ||
+                              !context.branch;
+        if ((oneRun && oneContext && together) || (oneRun && !run.branch) ||
+            (oneContext && !context.branch))
           pair(run.field->getMemberDecl(), run.value,
                context.field->getMemberDecl(), context.value);
       }
@@ -803,13 +822,15 @@ private:
   // belongs to, for which fn_ is null.
   const clang::NamedDecl *at_ = nullptr;
   const clang::FunctionDecl *fn_ = nullptr;
-  // Code that only runs under a condition, and the parameters tested before
-  // the function goes on, with where.
-  llvm::DenseSet<const clang::Stmt *> conditional_;
+  // Code that only runs under a condition, with the innermost branch it is
+  // in, and the parameters tested before the function goes on, with where.
+  llvm::DenseMap<const clang::Stmt *, const clang::Stmt *> conditional_;
   llvm::DenseMap<const clang::ParmVarDecl *, clang::SourceLocation> guards_;
   std::vector<std::pair<const clang::Expr *, clang::SourceLocation>> tests_;
   // The one value of a local, or null when it has several.
   llvm::DenseMap<const clang::ValueDecl *, const clang::Expr *> values_;
+  // What a local with several values held at first.
+  llvm::DenseMap<const clang::ValueDecl *, const clang::Expr *> firsts_;
   llvm::DenseSet<const clang::ValueDecl *> changed_;
   std::vector<Assignment> fieldWrites_;
   llvm::DenseMap<uint32_t, ParameterCast> casts_;

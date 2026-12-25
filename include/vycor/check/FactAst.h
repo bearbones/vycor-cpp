@@ -132,6 +132,13 @@ void forEachWrite(const clang::Stmt *stmt,
 // The variable an expression names, or nullptr.
 const clang::VarDecl *variableIn(const clang::Expr *expr);
 
+// Whether a call may run an override of the method it names.
+bool isDispatched(const clang::CallExpr *call);
+
+// Whether control does not go on after this statement: a return, a jump, a
+// throw, or a call that does not return.
+bool isExit(const clang::Stmt *stmt);
+
 // Strips parentheses, casts, and the temporaries and cleanups around an
 // expression.
 const clang::Expr *stripCasts(const clang::Expr *expr);
