@@ -2181,6 +2181,13 @@ Ops *good() { Ops *o = new Ops; o->id = 1; return o; }
   CHECK(find("void init(Ops &); void g() { init(*good()); }") == Lines{});
   CHECK(find("struct Base { virtual void init(Ops *) {} };\n"
              "void g(Base &b) { b.init(good()); }") == Lines{});
+  CHECK(find("struct Init { void go(Ops *o) { o->cb = f; } };\n"
+             "void g(Init *i) { (*i).go(good()); }") == Lines{});
+  CHECK(find("struct Own { Ops *ops; }; void (*finish)(Ops *) = fill;\n"
+             "void g(Own &w) { w.ops = good(); finish(w.ops); }") == Lines{});
+  CHECK(find("void init(Ops **); void g() { Ops *o = good(); init(&o); }") ==
+        Lines{});
+  CHECK(find("void g() { Ops *o = good(); o[0].cb = f; }") == Lines{});
   // Another object of the type.
   CHECK(find("void g() { fill(new Ops); (new Ops)->cb = f; }") ==
         Lines{"a.cpp:7"});
@@ -2211,6 +2218,15 @@ Ops *make() { Ops *o = new Ops; o->id = 1; return o; }
   };
   CHECK(find("") == Lines{});
   CHECK(find("auto slot = &make()->cb;") == Lines{});
+  CHECK(find("void g(Ops *o) { (void)o->cb; const auto &r = o->cb; }") ==
+        Lines{});
+  CHECK(find("void g(Ops *o) { o->cb(); } void h() { fill(make()); }\n"
+             "Ops *braced() { Ops *o{new Ops}; Ops *p = o; p->id = 1; "
+             "return o; }") == Lines{"a.cpp:7"});
+  CHECK(find("struct Self { void (*cb)(Self *); int n; }; struct Own { Self *s; "
+             "};\nvoid g(Own &w) { w.s->cb(w.s); }\n"
+             "Self *self() { Self *s = new Self; s->n = 1; return s; }") ==
+        Lines{"a.cpp:8"});
   CHECK(find("void g(Ops *(&all)[2]) { for (Ops *o : all) o->cb(); }") ==
         Lines{"a.cpp:5"});
   CHECK(find("void g(Ops *o) { o->cb(); } void h() { fill(make()); }\n"

@@ -242,6 +242,8 @@ private:
           if (Object *object = objectOf(value); object && object != &alias) {
             object->whole = object->whole || alias.whole;
             object->returned = object->returned || alias.returned;
+            object->touched = object->touched || alias.touched;
+            object->escapes = object->escapes || alias.escapes;
             object->members.insert(alias.members.begin(), alias.members.end());
             object->handedTo.insert(alias.handedTo.begin(),
                                     alias.handedTo.end());
@@ -277,6 +279,11 @@ private:
   }
 
   void assign(Object &object, const clang::Expr *value) {
+    if (const auto *list = llvm::dyn_cast<clang::InitListExpr>(value)) {
+      if (list->getNumInits() == 1) // Ops *p{value}
+        assign(object, list->getInit(0));
+      return;
+    }
     if (value->isNullPointerConstant(
             context_, clang::Expr::NPC_ValueDependentIsNotNull))
       return;
@@ -287,6 +294,8 @@ private:
       return;
     }
     object.values.push_back(value);
+    if (objectOf(value))
+      handled(value); // what the alias does is added to it at the end
   }
 
   void handled(const clang::Expr *expr) {
@@ -312,9 +321,19 @@ private:
         object->touched = true;
         handled(base);
       }
-      if (isCallbackField(member->getMemberDecl()) &&
+    } else if (const auto *cast =
+                   llvm::dyn_cast<clang::ImplicitCastExpr>(stmt)) {
+      // Its value is taken; naming a member alone reads nothing.
+      const auto *member =
+          llvm::dyn_cast<clang::MemberExpr>(cast->getSubExpr()->IgnoreParens());
+      if (cast->getCastKind() == clang::CK_LValueToRValue && member &&
+          isCallbackField(member->getMemberDecl()) &&
           !writes_.contains(member))
         fieldRead(member);
+    } else if (const auto *at =
+                   llvm::dyn_cast<clang::ArraySubscriptExpr>(stmt)) {
+      if (Object *object = objectOf(at->getBase()))
+        object->whole = true; // p[0].close = f
     } else if (const auto *call = llvm::dyn_cast<clang::CallExpr>(stmt)) {
       if (const auto *op = llvm::dyn_cast<clang::CXXOperatorCallExpr>(call);
           op && op->getOperator() == clang::OO_Equal)
@@ -333,8 +352,12 @@ private:
       if (objectOf(test->getCond()))
         handled(test->getCond());
     } else if (const auto *op = llvm::dyn_cast<clang::UnaryOperator>(stmt)) {
-      if (op->getOpcode() == clang::UO_LNot && objectOf(op->getSubExpr()))
-        handled(op->getSubExpr());
+      if (Object *object = objectOf(op->getSubExpr())) {
+        if (op->getOpcode() == clang::UO_LNot)
+          handled(op->getSubExpr());
+        else if (op->getOpcode() == clang::UO_AddrOf)
+          object->whole = true; // init(&p) may set what it points to
+      }
     } else if (const auto *freed = llvm::dyn_cast<clang::CXXDeleteExpr>(stmt)) {
       if (objectOf(freed->getArgument()))
         handled(freed->getArgument());
@@ -508,14 +531,16 @@ private:
     if (const auto *member = llvm::dyn_cast<clang::CXXMemberCallExpr>(call))
       if (const auto *named = llvm::dyn_cast<clang::MemberExpr>(
               member->getCallee()->IgnoreParens());
-          named && named->isArrow() && !key.empty()) {
-        if (Object *object = objectOf(named->getBase())) {
+          named && !key.empty() &&
+          (named->isArrow() || baseOf(named)->getType()->isPointerType())) {
+        const clang::Expr *base = baseOf(named);
+        if (Object *object = objectOf(base)) {
           if (unseen || isDispatched(call))
             object->whole = true;
           else
             object->handedTo.emplace(key.str(), kThis);
         } else {
-          keep(named->getBase(), isDispatched(call) ? "" : key, kThis);
+          keep(base, isDispatched(call) ? "" : key, kThis);
         }
       }
     const llvm::ArrayRef<const clang::Expr *> args =
@@ -523,6 +548,17 @@ private:
                : llvm::ArrayRef<const clang::Expr *>(call->getArgs(),
                                                      call->getNumArgs());
     pass(callee, args, unseen || isDispatched(call));
+    if (callee)
+      return;
+    // finish(owner->ops), but not owner->ops->close(owner->ops).
+    const auto *through = llvm::dyn_cast<clang::MemberExpr>(
+        call->getCallee()->IgnoreParenImpCasts());
+    for (const clang::Expr *arg : args)
+      if (!objectOf(arg) &&
+          !(through && pointsToRecord(stripCasts(arg)->getType()) &&
+            recordBehind(stripCasts(arg)->getType()) ==
+                through->getMemberDecl()->getDeclContext()))
+        keep(arg, "", 0);
   }
 
   // Objects given to a function; `unseen` when its body is not known.
@@ -541,9 +577,6 @@ private:
           if (Object *referred = objectOf(op->getSubExpr());
               referred || (referred = resultOf(op->getSubExpr())))
             referred->whole = true;
-        if (key.empty())
-          if (Object *made = resultOf(args[i]))
-            made->whole = true;
         // memset(&object->first, 0, ...) goes on to the members after it.
         if (Object *into = objectInto(args[i]);
             into && (unseen || isOneOf(name, {"memset", "memcpy", "memmove"})))
@@ -784,7 +817,7 @@ private:
 struct Setting {
   bool whole = false;
   std::set<llvm::StringRef> members;
-  std::vector<std::string> handedTo; // parameters: "fn#index"
+  std::set<std::string> handedTo; // parameters: "fn#index"
 };
 
 struct Factory {
@@ -830,7 +863,7 @@ public:
       if (members == records_.end() || members->second.empty() ||
           !allocators_.count(factory.allocator.str()))
         continue;
-      const std::vector<std::string> to = std::move(factory.set.handedTo);
+      const std::set<std::string> to = std::move(factory.set.handedTo);
       factory.set.handedTo.clear();
       for (const std::string &callee : to)
         adopt(factory.set, callee);
@@ -903,7 +936,7 @@ private:
         const uint64_t handed = in.num();
         for (uint64_t i = 0; i < handed && in.ok(); ++i) {
           const llvm::StringRef callee = in.str();
-          object.set.handedTo.push_back(parameter(callee, in.u32()));
+          object.set.handedTo.insert(parameter(callee, in.u32()));
         }
         if (!in.ok())
           return;
@@ -979,13 +1012,13 @@ private:
     return (fn + "#" + llvm::Twine(index)).str();
   }
 
-  static bool merge(Setting &into, const Setting &from) {
+  static bool merge(Setting &into, const Setting &from, bool handoffs = true) {
     const bool whole = into.whole;
     const size_t members = into.members.size();
     into.whole = into.whole || from.whole;
     into.members.insert(from.members.begin(), from.members.end());
-    into.handedTo.insert(into.handedTo.end(), from.handedTo.begin(),
-                         from.handedTo.end());
+    if (handoffs)
+      into.handedTo.insert(from.handedTo.begin(), from.handedTo.end());
     return into.whole != whole || into.members.size() != members;
   }
 
@@ -1013,7 +1046,7 @@ private:
     while (changed) {
       changed = false;
       for (auto &[node, setting] : parameters_) {
-        const std::vector<std::string> to = setting.handedTo;
+        const std::set<std::string> to = setting.handedTo;
         for (const std::string &callee : to)
           changed = adopt(setting, callee) || changed;
       }
@@ -1040,9 +1073,7 @@ private:
       setting.whole = true;
       return !before;
     }
-    Setting from = it->second;
-    from.handedTo.clear();
-    return merge(setting, from);
+    return merge(setting, it->second, /*handoffs=*/false);
   }
 
   Setting everythingSet(const std::vector<const Factory *> &copies) const {
@@ -1066,7 +1097,7 @@ private:
       if (it == results_.end())
         continue;
       Setting later = it->second;
-      const std::vector<std::string> to = later.handedTo;
+      const std::set<std::string> to = later.handedTo;
       for (const std::string &callee : to)
         adopt(later, callee);
       merge(out, later);

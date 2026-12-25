@@ -54,16 +54,17 @@ A function that
   on the result, nor where the program keeps such an object
   (`owner->ops->close = f`).
 
-A member nothing reads is not reported, nor one that is read only when
-another member allows it, as in `if (ops->has_close) ops->close();`. An
-allocation with `__GFP_ZERO` among its flags, or with flags that are a
-parameter, counts as cleared.
+A member nothing reads is not reported, nor one that is read only after a
+member of any object was tested, as in `if (ops->has_close) ops->close();`.
+An allocation with `__GFP_ZERO` among its flags, or with flags from a
+variable that is not constant, counts as cleared.
 
 ## What counts as setting every member
 
-`memset`, also of the part that starts at a member, `*p = value`, and handing the pointer to a function without an
-indexed body, through a function pointer, or to anything the check does not
-follow. In all these cases nothing is reported for the object.
+`memset`, also of the part that starts at a member, `*p = value`, and
+handing the pointer to a function without an indexed body, through a
+function pointer, or to anything the check does not follow. In all these
+cases nothing is reported for the object.
 
 ## Limits
 
@@ -73,8 +74,9 @@ follow. In all these cases nothing is reported for the object.
   called.
 - An object stored elsewhere rather than returned is not examined, nor is
   a table of function pointers that is embedded in another object.
-- A member that is set through a pointer kept in another object counts as
-  set for every object of the type.
+- A member that is set through a pointer kept in another object, or returned
+  by a virtual function or a function pointer, counts as set for every object
+  of the type.
 - Memory that is held as `void *` before it gets its type is not followed.
 - Enabling the check turns `--checkpoint` off for the whole run. It adds no
   parse.
