@@ -84,6 +84,7 @@ struct Release {
 
 // The function's first argument is what it releases.
 Release releaseFamily(llvm::StringRef name) {
+  name.consume_back("_noprof");
   return llvm::StringSwitch<Release>(name)
       .Case("free", {kMalloc, "free"})
       .Case("realloc", {kMalloc, "realloc"})
@@ -109,7 +110,8 @@ std::string familyNames(uint32_t families) {
 // ---------------------------------------------------------------------------
 // The facts. A <node> is a string naming a place a pointer can be: "F" + a
 // field's USR, "R" + a function's key (its result), "P<n>:" + a function's
-// key (a parameter it releases).
+// key (a parameter it releases), "L" + a C library allocator's or release's
+// name (described only when the program defines a function of that name).
 //
 //   Value    str node, num families, num n, n * str node, str where, str site
 //              one value the node takes: families known on the spot
@@ -209,8 +211,26 @@ private:
            op == clang::OO_Delete || op == clang::OO_Array_Delete;
   }
 
-  // The record behind a parameter that lets its members be assigned, when
-  // it has any that are pointers.
+  // The members of a record, its bases and the records inside it that are
+  // pointers.
+  void pointerFields(const clang::RecordDecl *record,
+                     std::vector<std::string> &nodes,
+                     unsigned depth = 0) {
+    record = record ? record->getDefinition() : nullptr;
+    if (!record || depth > 4 || names_.inSystemHeader(record->getLocation()))
+      return;
+    if (const auto *cxx = llvm::dyn_cast<clang::CXXRecordDecl>(record))
+      for (const clang::CXXBaseSpecifier &base : cxx->bases())
+        pointerFields(base.getType()->getAsRecordDecl(), nodes, depth + 1);
+    for (const clang::FieldDecl *field : record->fields()) {
+      if (!isObjectPointer(field->getType()))
+        pointerFields(field->getType()->getAsRecordDecl(), nodes, depth + 1);
+      else if (std::string node = fieldNode(field); !node.empty())
+        nodes.push_back(std::move(node));
+    }
+  }
+
+  // The record behind a parameter that lets its members be assigned.
   const clang::RecordDecl *assignable(clang::QualType type) const {
     if (!type->isPointerType() && !type->isLValueReferenceType())
       return nullptr;
@@ -218,11 +238,6 @@ private:
     const clang::RecordDecl *record =
         type.isConstQualified() ? nullptr : type->getAsRecordDecl();
     record = record ? record->getDefinition() : nullptr;
-    if (!record || std::none_of(record->field_begin(), record->field_end(),
-                                [](const clang::FieldDecl *field) {
-                                  return isObjectPointer(field->getType());
-                                }))
-      return nullptr;
     return record;
   }
 
@@ -233,10 +248,7 @@ private:
       return;
     if (records_.insert(key).second) {
       std::vector<std::string> nodes;
-      for (const clang::FieldDecl *field : record->fields())
-        if (isObjectPointer(field->getType()))
-          if (std::string node = fieldNode(field); !node.empty())
-            nodes.push_back(std::move(node));
+      pointerFields(record, nodes);
       out_.num(kFields);
       out_.str(key);
       out_.num(nodes.size());
@@ -255,6 +267,37 @@ private:
     return key.empty() ? std::string() : ("F" + key).str();
   }
 
+  // A callee whose body no TU may have can store to the members of what it is
+  // given, and of its own object. The analysis knows which have one.
+  void mayFill(const clang::FunctionDecl *callee,
+               llvm::ArrayRef<const clang::Expr *> args) {
+    const clang::FunctionDecl *body = nullptr;
+    if (callee->isImplicit() || callee->isDefaulted() ||
+        (callee->hasBody(body) && !names_.inSystemHeader(body->getLocation())))
+      return;
+    const llvm::StringRef key = names_.key(callee);
+    const size_t count = std::min<size_t>(args.size(), callee->getNumParams());
+    for (size_t i = 0; i < count; ++i)
+      if (const clang::RecordDecl *record =
+              assignable(callee->getParamDecl(i)->getType());
+          record && !isNull(stripCasts(args[i])))
+        filled(key, record);
+    if (const auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(callee);
+        method && changesObject(method))
+      filled(key, method->getParent());
+  }
+
+  bool changesObject(const clang::CXXMethodDecl *method) const {
+    return !method->isStatic() && !method->isConst() &&
+           !llvm::isa<clang::CXXDestructorDecl>(method) &&
+           !names_.inSystemHeader(method->getLocation());
+  }
+
+  bool isNull(const clang::Expr *expr) const {
+    return expr->isNullPointerConstant(
+        context_, clang::Expr::NPC_ValueDependentIsNotNull);
+  }
+
   // An overrider with a body is also one of each function it overrides.
   void defines(const clang::FunctionDecl *fn) {
     out_.num(kDefines);
@@ -271,14 +314,20 @@ private:
   Sources sourcesOf(const clang::Expr *expr, unsigned depth = 0) {
     if (!expr || depth > 16)
       return unknown();
-    if (expr->isNullPointerConstant(context_,
-                                    clang::Expr::NPC_ValueDependentIsNotNull))
+    if (isNull(expr))
       return {};
     expr = stripCasts(expr);
     if (const auto *init = llvm::dyn_cast<clang::CXXDefaultInitExpr>(expr))
       return sourcesOf(init->getExpr(), depth + 1);
-    if (expr->isNullPointerConstant(context_,
-                                    clang::Expr::NPC_ValueDependentIsNotNull))
+    if (isNull(expr))
+      return {};
+    if (const auto *list = llvm::dyn_cast<clang::InitListExpr>(expr)) // p{}
+      return list->getNumInits() == 0 ? Sources{}
+             : list->getNumInits() == 1
+                 ? sourcesOf(list->getInit(0), depth + 1)
+                 : unknown();
+    if (llvm::isa<clang::ImplicitValueInitExpr, clang::CXXScalarValueInitExpr>(
+            expr))
       return {};
     if (const auto *made = llvm::dyn_cast<clang::CXXNewExpr>(expr)) {
       const clang::FunctionDecl *op = made->getOperatorNew();
@@ -306,8 +355,12 @@ private:
       if (!callee || allocatesOrReleases(callee))
         return unknown();
       const llvm::StringRef name = plainName(callee);
-      if (const uint32_t family = allocationFamily(name))
-        return {family, {}};
+      if (const uint32_t family = allocationFamily(name)) {
+        Sources out{family, {}};
+        if (family & kMalloc) // unless the program has its own
+          out.nodes.insert(("L" + name).str());
+        return out;
+      }
       if (name == "exchange" && call->getNumArgs() == 2)
         return sourcesOf(call->getArg(0), depth + 1);
       if (names_.inSystemHeader(callee->getLocation()) ||
@@ -362,6 +415,7 @@ private:
     known_.clear();
     unclear_.clear();
     changed_.clear();
+    nulled_.clear();
     conditions_.clear();
   }
 
@@ -371,7 +425,8 @@ private:
   bool always(const clang::Stmt *stmt, const Variables &names) const {
     bool always = true;
     const auto look = [&](const clang::Expr *condition) {
-      bool named = false, member = false, counts = false;
+      bool named = false;
+      unsigned members = 0, counted = 0; // members, and those counted down
       if (condition)
         forEachStmt(condition, [&](const clang::Stmt *inner) {
           if (const auto *ref = llvm::dyn_cast<clang::DeclRefExpr>(inner)) {
@@ -381,13 +436,16 @@ private:
           } else if (llvm::isa<clang::CXXThisExpr>(inner)) {
             always = false;
           } else if (llvm::isa<clang::MemberExpr>(inner)) {
-            member = true;
+            ++members;
           } else if (const auto *op =
                          llvm::dyn_cast<clang::UnaryOperator>(inner)) {
-            counts = counts || op->isIncrementDecrementOp();
+            if (op->isIncrementDecrementOp())
+              forEachStmt(op->getSubExpr(), [&](const clang::Stmt *part) {
+                counted += llvm::isa<clang::MemberExpr>(part);
+              });
           }
         });
-      always = always && named && (counts || !member);
+      always = always && named && members == counted;
     };
     conditions_.around(stmt, look);
     for (const auto &[condition, at] : conditions_.tests())
@@ -399,12 +457,20 @@ private:
 
   void function(const clang::FunctionDecl *fn) {
     start(fn, fn);
-    if (std::any_of(fn->param_begin(), fn->param_end(),
+    const auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(fn);
+    if ((method && changesObject(method)) ||
+        std::any_of(fn->param_begin(), fn->param_end(),
                     [&](const clang::ParmVarDecl *param) {
                       return assignable(param->getType()) != nullptr;
-                    })) {
+                    }))
       defines(fn);
-    }
+    // The program's own strndup, for the other TUs that call it.
+    if (const clang::IdentifierInfo *id = fn->getIdentifier();
+        id && fn->isExternC() && !names_.inSystemHeader(fn->getLocation()) &&
+        ((allocationFamily(id->getName()) |
+          releaseFamily(id->getName()).accepts) &
+         kMalloc))
+      value(("L" + id->getName()).str(), nullptr);
     forEachStmt(fn, [&](const clang::Stmt *stmt) {
       survey(stmt);
       conditions_.survey(stmt);
@@ -429,8 +495,11 @@ private:
       for (const clang::Decl *decl : decls->decls())
         if (const auto *var = llvm::dyn_cast<clang::VarDecl>(decl)) {
           if (var->getType()->isReferenceType() && var->hasInit()) {
-            if (const clang::VarDecl *bound = local(var->getInit()))
+            if (const clang::VarDecl *bound = local(var->getInit())) {
               unclear_.insert(bound);
+              if (!var->getType().getNonReferenceType().isConstQualified())
+                changed_.insert(bound);
+            }
           } else if (isObjectPointer(var->getType())) {
             // int *p; p = malloc(...): no value yet, not an unknown one.
             auto &values = values_[var];
@@ -442,9 +511,9 @@ private:
       if (const clang::VarDecl *var =
               op->isAssignmentOp() ? local(op->getLHS()) : nullptr) {
         // delete p; p = nullptr;
-        if (op->getOpcode() != clang::BO_Assign ||
-            !op->getRHS()->isNullPointerConstant(
-                context_, clang::Expr::NPC_ValueDependentIsNotNull))
+        if (op->getOpcode() == clang::BO_Assign && isNull(op->getRHS()))
+          nulled_[var].push_back(op->getOperatorLoc());
+        else
           changed_.insert(var);
         if (op->getOpcode() == clang::BO_Assign)
           values_[var].push_back(op->getRHS());
@@ -559,6 +628,9 @@ private:
                 freed->getArgument(), freed);
     } else if (const auto *call = llvm::dyn_cast<clang::CallExpr>(stmt)) {
       readCall(call);
+    } else if (const auto *made =
+                   llvm::dyn_cast<clang::CXXConstructExpr>(stmt)) {
+      mayFill(made->getConstructor(), {made->getArgs(), made->getNumArgs()});
     }
   }
 
@@ -611,9 +683,7 @@ private:
     if (node.empty() || node == "R")
       return;
     const Sources from = expr ? sourcesOf(expr) : unknown();
-    if (from.families == 0 && from.nodes.empty())
-      return; // null
-    out_.num(kValue);
+    out_.num(kValue); // also of null: a place that is known
     out_.str(node);
     put(from);
     out_.str(at_->getQualifiedNameAsString());
@@ -621,6 +691,7 @@ private:
   }
 
   std::string parameterNode(const clang::Expr *expr, Variables &names) {
+    const clang::SourceLocation before = expr->getExprLoc();
     const clang::ParmVarDecl *param = nullptr;
     for (unsigned step = 0; !param && step < 8; ++step) {
       const clang::VarDecl *var = variableIn(stripCasts(expr));
@@ -638,6 +709,11 @@ private:
     }
     if (!param || changed_.contains(param))
       return {};
+    if (auto it = nulled_.find(param); it != nulled_.end())
+      for (clang::SourceLocation at : it->second)
+        if (context_.getSourceManager().isBeforeInTranslationUnit(
+                at, before))
+          return {}; // not delete p; p = nullptr;
     return ("P" + llvm::Twine(param->getFunctionScopeIndex()) + ":" +
             names_.key(fn_))
         .str();
@@ -700,11 +776,7 @@ private:
       return;
     const llvm::StringRef key = names_.key(callee);
     const llvm::ArrayRef<const clang::Expr *> args = argumentsOf(call, callee);
-    const clang::FunctionDecl *body = nullptr;
-    if (!callee->hasBody(body) || names_.inSystemHeader(body->getLocation()))
-      for (const clang::ParmVarDecl *param : callee->parameters())
-        if (const clang::RecordDecl *record = assignable(param->getType()))
-          filled(key, record);
+    mayFill(callee, args);
     if (names_.inSystemHeader(callee->getLocation()) || isDispatched(call))
       return;
     const size_t count = std::min<size_t>(args.size(), callee->getNumParams());
@@ -742,6 +814,9 @@ private:
       values_;
   llvm::DenseSet<const clang::VarDecl *> unclear_;
   llvm::DenseSet<const clang::VarDecl *> changed_;
+  llvm::DenseMap<const clang::VarDecl *,
+                 llvm::SmallVector<clang::SourceLocation, 1>>
+      nulled_;
   llvm::DenseSet<const clang::VarDecl *> visiting_;
   llvm::DenseMap<const clang::VarDecl *, Sources> known_;
   llvm::StringSet<> fills_;
@@ -946,7 +1021,7 @@ private:
         if (!places_.count(from.str()))
           undefined.insert(from.str());
     for (const std::string &node : undefined)
-      places_[node].families = kUnknown;
+      places_[node].families = node[0] == 'L' ? 0 : uint32_t(kUnknown);
     bool changed = true;
     while (changed) {
       changed = false;
@@ -973,6 +1048,10 @@ private:
   void judge(const EventFact &event, uint32_t accepts, llvm::StringRef release,
              const std::string &through,
              std::vector<Diagnostic> &diagnostics) {
+    // The program has its own free.
+    if (auto own = places_.find(("L" + release).str());
+        own != places_.end() && (own->second.families & kUnknown))
+      return;
     uint32_t families = event.families;
     const Place *allocated = nullptr;
     for (llvm::StringRef node : event.nodes) {

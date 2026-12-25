@@ -53,9 +53,9 @@ function result can take, over the whole program, is null or an allocation
 of a family the release does not accept. One value of unknown origin, or
 one the release accepts, is enough to stay silent. A member's value becomes
 unknown when its address is taken, it is bound to a non-const reference, or
-its object is given, by a pointer or reference to its type that is not
-const, to a function whose body is not indexed. For a virtual function, the
-body of one overrider is enough.
+its object is given, by a pointer or reference that is not const, to a
+function, a method or a constructor whose body is not indexed. For a virtual
+function, the body of one overrider is enough.
 
 A function releases its parameter when it does so on every path, or only
 tests that parameter, or a count it holds (`if (--n->refs == 0)`), first.
@@ -67,6 +67,8 @@ One that another parameter, a member or a constant decides has no family.
   not reported. Which one it holds usually depends on a flag beside it.
 - Members of unions are not tracked.
 - Wrappers whose body is not indexed are unknown.
+- A call through a pointer to a function is taken to reach a function whose
+  body is indexed.
 - Stores through `memcpy`, or by a function that takes the object as
   `void *`, are not seen. When such a store is the only one of another
   family, a release that is right is reported.
