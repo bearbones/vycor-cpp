@@ -16,6 +16,7 @@
 #pragma once
 
 #include "vycor/callgraph/StringInterner.h"
+#include "vycor/check/FactCheck.h"
 #include "vycor/check/IsaLeak.h"
 
 #include "llvm/ADT/StringRef.h"
@@ -600,6 +601,9 @@ public:
   // isa-leak facts (check/IsaLeak.h): their own store, own lock.
   IsaLeakFacts &mutableIsaLeakFacts() { return isaLeak_; }
   const IsaLeakFacts &isaLeakFacts() const { return isaLeak_; }
+  // The fact checks' facts (check/FactCheck.h): their own store, own lock.
+  CheckFactStore &mutableCheckFacts() { return checkFacts_; }
+  const CheckFactStore &checkFacts() const { return checkFacts_; }
   const std::vector<OdrEntry> &odrDefinitions() const { return odrEntries_; }
 
   // Explicit class template specializations (see SpecializationEntry).
@@ -737,6 +741,7 @@ private:
   std::vector<ExceptionBoundaryEntry> exceptionBoundaries_;
   std::unordered_map<std::string, size_t> exceptionBoundaryKeys_;
   IsaLeakFacts isaLeak_;
+  CheckFactStore checkFacts_;
   std::vector<OdrEntry> odrEntries_;
   std::unordered_map<std::string, size_t> odrByKey_; // full-identity dedup keys
   std::unordered_map<SId, std::vector<SpecializationEntry>> specializations_;

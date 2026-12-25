@@ -52,7 +52,8 @@ constexpr char kMagic[4] = {'V', 'Y', 'C', 'J'};
 // v18: the lock-order-inversion Diagnostic kinds renumber Custom.
 // v19: staticInits carry calledUsrs. v20: a phase-1 contribution ends with
 // the probe field of the index payload (always "not collected" here).
-constexpr uint32_t kVersion = 20;
+// v21: the index payload carries the fact checks' facts (always none here).
+constexpr uint32_t kVersion = 21;
 constexpr size_t kHeaderSize = 4 + 4 + 8;
 
 constexpr uint8_t kKindAttempt = 1;
@@ -244,6 +245,10 @@ uint64_t checkOptionsFingerprint(const AnalysisOptions &opts) {
   canon += opts.enableExceptionBoundaryDiag ? '1' : '0';
   canon += "|isa=";
   canon += opts.enableIsaLeakDiag ? '1' : '0';
+  for (const auto &name : opts.factChecks) {
+    canon += '+';
+    canon += name;
+  }
   canon += "|odr=";
   canon += opts.enableOdrDiag ? '1' : '0';
   // These change phase-2 diagnostic content.
@@ -313,6 +318,7 @@ CheckIndexPayload CheckIndexPayload::capture(const GlobalIndex &shard) {
     p.exceptionBoundaries.push_back(e);
   });
   shard.isaLeakFacts().capture(p.isaLeak);
+  p.checkFacts = shard.checkFacts().all();
   shard.forEachSpecialization(
       [&](const SpecializationEntry &e) { p.specializations.push_back(e); });
   shard.forEachDefaultArg(
@@ -357,6 +363,8 @@ void CheckIndexPayload::applyTo(GlobalIndex &into) const {
         std::vector<ExceptionBoundaryEntry>(exceptionBoundaries));
   if (!isaLeak.empty())
     into.mutableIsaLeakFacts().apply(isaLeak);
+  for (const auto &e : checkFacts)
+    into.mutableCheckFacts().add(e);
   for (const auto &e : specializations)
     into.addSpecialization(e);
   for (const auto &e : defaultArgs)
@@ -673,6 +681,12 @@ void encodeIndexPayload(std::string &out, const CheckIndexPayload &p,
     putU32(out, st.profile);
     putU32(out, st.tu);
   }
+  putU32(out, static_cast<uint32_t>(p.checkFacts.size()));
+  for (const auto &facts : p.checkFacts) {
+    putStr(out, facts.check);
+    putStr(out, facts.tu);
+    putStr(out, facts.bytes);
+  }
   encodeProbe(out, withProbe ? p.probe : TuProbe());
 }
 
@@ -907,6 +921,14 @@ bool decodeIndexPayload(Reader &r, CheckIndexPayload &p) {
         st.profile >= isa.profiles.size() || st.tu >= isa.tus.size())
       r.ok = false;
     isa.sightings.push_back(st);
+  }
+  uint32_t nCheckFacts = r.u32();
+  for (uint32_t i = 0; i < nCheckFacts && r.ok; ++i) {
+    CheckFacts facts;
+    facts.check = r.str();
+    facts.tu = r.str();
+    facts.bytes = r.str();
+    p.checkFacts.push_back(std::move(facts));
   }
   return decodeProbe(r, p.probe);
 }
@@ -1315,8 +1337,9 @@ namespace {
 // v17: the unsynchronized-shared-global Diagnostic kinds renumber Custom.
 // v18: the lock-order-inversion Diagnostic kinds renumber Custom.
 // v19: staticInits carry calledUsrs. v20: an index payload ends with the
-// TU's phase-2 probe.
-constexpr uint32_t kShardVersion = 20;
+// TU's phase-2 probe. v21: the fact checks' facts (check/FactCheck.h)
+// precede it.
+constexpr uint32_t kShardVersion = 21;
 
 bool writeShardFile(const std::string &path, const char magic[4],
                     const std::vector<std::pair<std::string, std::string>>
@@ -1469,6 +1492,7 @@ bool writeGlobalIndexFile(const std::string &path, const GlobalIndex &index) {
           payload.noexceptFacts.clear();
           payload.exceptionBoundaries.clear();
           payload.isaLeak = IsaLeakPayload();
+          payload.checkFacts.clear();
           encodeIndexPayload(bytes, payload);
           return bytes;
         }()}});

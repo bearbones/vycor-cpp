@@ -5,6 +5,9 @@ add_library(vycor_lib
   check/HotPathEffects.cpp
   check/AbiLayout.cpp
   check/IsaLeak.cpp
+  check/FactAst.cpp
+  check/FactCheck.cpp
+  check/InferredFormat.cpp
   check/CallbackUnderLock.cpp
   check/CouldBeInternal.cpp
   check/LockJoin.cpp

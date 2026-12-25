@@ -126,7 +126,7 @@ Token-identical copies at different sites are deliberately not flagged
 are suppressed. This is the ODR class ordinary builds cannot see: linkers
 error on duplicate strong symbols but silently keep one arbitrary copy of
 mismatched weak/COMDAT definitions. OdrEntries ride checkpoint payloads
-and worker shards (since journal/shard format v2; v20 is current — v20 appends the phase-2 probe to the index payload, which worker shards fill and the journal leaves uncollected).
+and worker shards (since journal/shard format v2; v21 is current — v20 appended the phase-2 probe to the index payload, which worker shards fill and the journal leaves uncollected; v21 put the fact checks' facts before it).
 
 `--isolate-workers [--workers N]` runs the per-TU parses in subprocess
 workers (megascope's model): the parent spawns `check --index-worker` /
@@ -279,6 +279,30 @@ worker shards (since v15) in that interned form (`IsaLeakPayload`: tables plus
 flat id triples) but not the phase-2 handoff. Enabling it turns the
 `--checkpoint` journal off. Reference: `docs/checks/isa-leak.md`; tests in
 `tests/test_check_isa_leak.cpp`.
+
+**Fact checks** (`check/FactCheck.h`) are cross-TU checks made of two
+functions: `collect` writes what it saw in a finished phase-1 parse to a
+`FactWriter`, and `analyze` joins every TU's facts in phase 1.5. The
+index (`CheckFactStore`, own lock), the worker shards and the
+`AnalysisOptions::factChecks` name list carry the facts as opaque bytes, so
+a new check adds a row to `factChecks()`, its `builtinChecks()` and
+`checkSeverity` rows, a page and a corpus case, and changes neither an
+index class nor the shard format. Findings are `Diagnostic::Custom` under
+the check's name, `note` set per finding. `FactReader` must survive any
+bytes (shards are fuzzed): loop on `more()`, and check `ok()` before using
+a decoded record. `check/FactAst.h` holds the AST reading they share
+(which bodies to visit, cross-TU keys, callee and cast stripping).
+Enabling one turns the `--checkpoint` journal off. Tests:
+`tests/test_check_facts.cpp`.
+
+- `inferred-format-string` (`check/InferredFormat.cpp`): non-literal text
+  as the format, with no argument after it, of a printf-style wrapper that
+  has no format attribute. A wrapper hands its parameter to a known
+  format or to another wrapper, with its own argument list or later
+  parameters as the arguments (fixpoint over all TUs). A parameter handed
+  on as the format is judged by the callers, an overridden method's
+  included. Annotated callees are the compiler's to check and are skipped.
+  Reference: `docs/checks/inferred-format-string.md`.
 
 ### `morph` — AST-Based Transformations
 

@@ -15,6 +15,7 @@
 
 #include "vycor/check/Indexer.h"
 #include "vycor/callgraph/UsrIdent.h"
+#include "vycor/check/FactCheck.h"
 #include "vycor/check/IsaLeak.h"
 #include "vycor/check/NoexceptFacts.h"
 #include "vycor/check/TypeNormalize.h"
@@ -1021,6 +1022,8 @@ void IndexerConsumer::HandleTranslationUnit(clang::ASTContext &context) {
     collectNoexceptFacts(context, index_);
   if (collectIsaLeakFacts_)
     collectIsaLeakFacts(context, index_);
+  if (!factChecks_.empty())
+    collectFactChecks(context, factChecks_, index_.mutableCheckFacts());
   if (afterIndexing_)
     afterIndexing_(context);
 }
@@ -1044,6 +1047,7 @@ IndexerAction::CreateASTConsumer(clang::CompilerInstance &ci,
       index_, ci.getSourceManager(), collectOdr_, collectSummaries_,
       collectAbiLayouts_, collectNoexceptFacts_, collectIsaLeakFacts_);
   consumer->setAfterIndexing(afterIndexing_);
+  consumer->setFactChecks(factChecks_);
   return consumer;
 }
 
@@ -1065,6 +1069,7 @@ std::unique_ptr<clang::FrontendAction> IndexerActionFactory::create() {
       index_, collectOdr_, collectSummaries_, collectAbiLayouts_,
       collectNoexceptFacts_, collectIsaLeakFacts_);
   action->setAfterIndexing(afterIndexing_);
+  action->setFactChecks(factChecks_);
   return action;
 }
 

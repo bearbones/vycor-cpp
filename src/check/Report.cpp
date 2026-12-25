@@ -345,6 +345,7 @@ Severity checkSeverity(const std::string &check) {
       {"isa-leak", Severity::Warning},
       {"unsynchronized-shared-global", Severity::Warning},
       {"lock-order-inversion", Severity::Warning},
+      {"inferred-format-string", Severity::Warning},
   };
   auto it = table.find(check);
   return it == table.end() ? Severity::Warning : it->second;

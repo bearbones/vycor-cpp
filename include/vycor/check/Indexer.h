@@ -24,6 +24,8 @@
 
 #include <functional>
 #include <memory>
+#include <string>
+#include <vector>
 
 namespace vycor {
 
@@ -104,9 +106,16 @@ public:
   using AfterIndexing = std::function<void(clang::ASTContext &)>;
   void setAfterIndexing(AfterIndexing fn) { afterIndexing_ = std::move(fn); }
 
+  // The fact checks (check/FactCheck.h) whose collectors run over the
+  // finished TU.
+  void setFactChecks(std::vector<std::string> names) {
+    factChecks_ = std::move(names);
+  }
+
 private:
   GlobalIndex &index_;
   IndexerVisitor visitor_;
+  std::vector<std::string> factChecks_;
   bool collectNoexceptFacts_ = false;
   bool collectIsaLeakFacts_ = false;
   AfterIndexing afterIndexing_;
@@ -126,6 +135,9 @@ public:
   void setAfterIndexing(IndexerConsumer::AfterIndexing fn) {
     afterIndexing_ = std::move(fn);
   }
+  void setFactChecks(std::vector<std::string> names) {
+    factChecks_ = std::move(names);
+  }
 
 private:
   GlobalIndex &index_;
@@ -135,6 +147,7 @@ private:
   bool collectNoexceptFacts_ = false;
   bool collectIsaLeakFacts_ = false;
   IndexerConsumer::AfterIndexing afterIndexing_;
+  std::vector<std::string> factChecks_;
 };
 
 // Factory for creating IndexerActions, for use with ClangTool.
@@ -152,6 +165,9 @@ public:
   void setAfterIndexing(IndexerConsumer::AfterIndexing fn) {
     afterIndexing_ = std::move(fn);
   }
+  void setFactChecks(std::vector<std::string> names) {
+    factChecks_ = std::move(names);
+  }
 
 private:
   GlobalIndex &index_;
@@ -161,6 +177,7 @@ private:
   bool collectNoexceptFacts_ = false;
   bool collectIsaLeakFacts_ = false;
   IndexerConsumer::AfterIndexing afterIndexing_;
+  std::vector<std::string> factChecks_;
 };
 
 } // namespace vycor

@@ -20,6 +20,7 @@
 #include "vycor/check/LockOrderInversion.h"
 #include "vycor/check/UnsynchronizedSharedGlobal.h"
 #include "vycor/check/DeadCodeAnalyzer.h"
+#include "vycor/check/FactCheck.h"
 #include "vycor/check/HotPathEffects.h"
 #include "vycor/check/Indexer.h"
 #include "vycor/check/Report.h"
@@ -1072,6 +1073,9 @@ int main(int argc, const char **argv) {
         return kUsage;
       }
     }
+    for (const auto &factCheck : vycor::factChecks())
+      if (enabledChecks.count(factCheck.name))
+        opts.factChecks.push_back(factCheck.name);
     opts.enableCallbackUnderLockDiag =
         enabledChecks.count("callback-under-lock") > 0;
     opts.enableNoexceptCandidateDiag =
@@ -1130,6 +1134,7 @@ int main(int argc, const char **argv) {
             opts.enableStaticInitOrderDiag || opts.enableExceptionEscapeDiag,
               opts.enableAbiLayoutDiag, opts.collectNoexceptFacts(),
               opts.enableIsaLeakDiag);
+          factory.setFactChecks(opts.factChecks);
           // The parent decides from the probe whether the TU is parsed
           // again for phase 2 (check/TuProbe.h).
           if (collectProbes)

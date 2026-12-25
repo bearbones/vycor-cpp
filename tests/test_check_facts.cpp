@@ -1,0 +1,883 @@
+// Copyright (c) 2026 The vycor-cpp Authors
+// Original author: Alex Mason
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "vycor/check/Analyzer.h"
+#include "vycor/check/CheckSet.h"
+#include "vycor/check/Checkpoint.h"
+#include "vycor/check/FactCheck.h"
+#include "vycor/check/Report.h"
+
+#include "llvm/ADT/SmallString.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/JSON.h"
+
+#include <catch2/catch_test_macros.hpp>
+#include <clang/Tooling/CompilationDatabase.h>
+
+#include <fstream>
+#include <map>
+#include <string>
+#include <vector>
+
+using namespace vycor;
+
+namespace {
+
+// Source files in a temporary directory, checked by one fact check.
+struct FactFixture {
+  std::string dir;
+  std::vector<std::string> sources;
+
+  explicit FactFixture(const std::map<std::string, std::string> &files,
+                       const std::vector<std::string> &flags = {}) {
+    llvm::SmallString<128> path;
+    REQUIRE_FALSE(llvm::sys::fs::createUniqueDirectory("fact_check", path));
+    llvm::SmallString<256> absolute;
+    REQUIRE_FALSE(llvm::sys::fs::real_path(path, absolute));
+    dir = std::string(absolute);
+    llvm::json::Array entries;
+    for (const auto &[name, body] : files) {
+      std::ofstream(dir + "/" + name) << body;
+      if (llvm::StringRef(name).ends_with(".h"))
+        continue;
+      const std::string file = dir + "/" + name;
+      const bool c = llvm::StringRef(name).ends_with(".c");
+      sources.push_back(file);
+      llvm::json::Array arguments{c ? "clang" : "clang++",
+                                  c ? "-std=c11" : "-std=c++17", "-I" + dir};
+      for (const std::string &flag : flags)
+        arguments.push_back(flag);
+      arguments.push_back("-c");
+      arguments.push_back(file);
+      entries.push_back(llvm::json::Object{
+          {"directory", dir},
+          {"file", file},
+          {"arguments", std::move(arguments)}});
+    }
+    std::ofstream(dir + "/compile_commands.json")
+        << llvm::formatv("{0:2}", llvm::json::Value(std::move(entries))).str();
+  }
+  ~FactFixture() { llvm::sys::fs::remove_directories(dir); }
+
+  std::vector<Diagnostic> run(const std::string &check,
+                              const std::string &checkpoint = "") const {
+    std::string error;
+    auto db =
+        clang::tooling::CompilationDatabase::loadFromDirectory(dir, error);
+    REQUIRE(db);
+    AnalysisOptions opts;
+    opts.threadCount = 1;
+    opts.factChecks = {check};
+    opts.checkpointPath = checkpoint;
+    std::vector<Diagnostic> out;
+    for (Diagnostic &diag : runAnalysis(*db, sources, opts))
+      if (diag.checkName == check)
+        out.push_back(std::move(diag));
+    return out;
+  }
+};
+
+bool mentions(const Diagnostic &diag, const std::string &text) {
+  return diag.message.find(text) != std::string::npos;
+}
+
+// "file.cpp:line" of each finding, notes marked, in report order.
+std::vector<std::string> lines(const std::vector<Diagnostic> &all) {
+  std::vector<std::string> out;
+  for (const Diagnostic &diag : all) {
+    const llvm::StringRef file =
+        llvm::StringRef(diag.callLocation).rsplit('/').second;
+    out.push_back(file.rsplit(':').first.str() + (diag.note ? " note" : ""));
+  }
+  return out;
+}
+
+using Lines = std::vector<std::string>;
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// The encoding and the store
+// ---------------------------------------------------------------------------
+
+TEST_CASE("fact encoding: values round-trip, damage is contained",
+          "[check][facts]") {
+  FactWriter out;
+  CHECK(out.empty());
+  out.num(0);
+  out.num(127);
+  out.num(128);
+  out.num(UINT64_MAX);
+  out.str("name");
+  out.str("");
+  out.str("name");
+  const std::string bytes = out.finish();
+  CHECK(out.empty());
+
+  FactReader in(bytes);
+  CHECK(in.num() == 0);
+  CHECK(in.num() == 127);
+  CHECK(in.num() == 128);
+  CHECK(in.num() == UINT64_MAX);
+  CHECK(in.str() == "name");
+  CHECK(in.str().empty());
+  CHECK(in.str() == "name");
+  CHECK(in.ok());
+  CHECK_FALSE(in.more());
+  // Reading past the end fails and stays failed.
+  CHECK(in.num() == 0);
+  CHECK_FALSE(in.ok());
+
+  // Every truncation reads without leaving the buffer, and ends.
+  for (size_t size = 0; size < bytes.size(); ++size) {
+    FactReader cut(llvm::StringRef(bytes).take_front(size));
+    unsigned reads = 0;
+    while (cut.more() && ++reads < 100)
+      (void)cut.str();
+    CHECK(reads < 100);
+  }
+  // A string table that claims more than the input holds.
+  FactReader big("\xff\xff\xff\xff\x7f");
+  CHECK_FALSE(big.ok());
+  // A number of more than 64 bits, after an empty string table.
+  FactReader wide(
+      llvm::StringRef("\0\xff\xff\xff\xff\xff\xff\xff\xff\xff\x03", 11));
+  CHECK(wide.ok());
+  CHECK(wide.num() == 0);
+  CHECK_FALSE(wide.ok());
+}
+
+TEST_CASE("fact store: a check's facts come back in TU order",
+          "[check][facts]") {
+  CheckFactStore store;
+  store.add({"a", "z.cpp", "1"});
+  store.add({"b", "y.cpp", "2"});
+  CheckFactStore shard;
+  shard.add({"a", "x.cpp", "4"});
+  shard.add({"a", "x.cpp", "3"});
+  store.absorb(shard);
+  std::string order;
+  for (const CheckFacts *facts : store.of("a"))
+    order += facts->tu + facts->bytes + " ";
+  CHECK(order == "x.cpp3 x.cpp4 z.cpp1 ");
+}
+
+TEST_CASE("fact checks: every one is a built-in check with a severity",
+          "[check][facts]") {
+  for (const FactCheck &check : factChecks()) {
+    bool found = false;
+    for (const CheckInfo &info : builtinChecks())
+      if (info.name == check.name) {
+        found = true;
+        CHECK_FALSE(info.defaultOn);
+      }
+    CHECK(found);
+  }
+}
+
+TEST_CASE("fact checks: worker shards carry the facts", "[check][facts]") {
+  GlobalIndex shard;
+  shard.mutableCheckFacts().add({"some-check", "a.cpp", std::string("\0x", 2)});
+  FactFixture files({{"a.cpp", ""}});
+  const std::string path = files.dir + "/shard";
+  TuOutcome parsed;
+  parsed.status = TuStatus::Indexed;
+  REQUIRE(writeCheckIndexShard(
+      path, {{"a.cpp", CheckIndexPayload::capture(shard)}}, {parsed}));
+  GlobalIndex parent;
+  REQUIRE(readCheckIndexShard(
+      path, [&](const std::string &, const CheckIndexPayload &payload) {
+        payload.applyTo(parent);
+      }));
+  REQUIRE(parent.checkFacts().all().size() == 1);
+  CHECK(parent.checkFacts().all()[0].check == "some-check");
+  CHECK(parent.checkFacts().all()[0].tu == "a.cpp");
+  CHECK(parent.checkFacts().all()[0].bytes == std::string("\0x", 2));
+}
+
+// ---------------------------------------------------------------------------
+// inferred-format-string
+// ---------------------------------------------------------------------------
+
+namespace {
+
+const char *const kErrorsHeader = R"cpp(
+#pragma once
+#include <stdarg.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+void set_error(int reason, const char *format, ...);
+void vset_error(int reason, const char *format, va_list args);
+char *outside(int which);
+#ifdef __cplusplus
+}
+#endif
+)cpp";
+
+const char *const kErrorsSource = R"cpp(
+#include "errors.h"
+#include <stdio.h>
+void vset_error(int reason, const char *format, va_list args) {
+  char text[64];
+  vsnprintf(text, sizeof text, format, args);
+}
+void set_error(int reason, const char *format, ...) {
+  va_list args;
+  va_start(args, format);
+  vset_error(reason, format, args);
+  va_end(args);
+}
+)cpp";
+
+std::vector<Diagnostic> formats(std::map<std::string, std::string> files,
+                                const std::vector<std::string> &flags = {}) {
+  files["errors.h"] = kErrorsHeader;
+  files["errors.c"] = kErrorsSource;
+  return FactFixture(files, flags).run("inferred-format-string");
+}
+
+} // namespace
+
+TEST_CASE("inferred-format-string: outside text through a wrapper of a "
+          "wrapper",
+          "[check][inferred-format]") {
+  const auto found = formats({{"use.c", R"cpp(#include "errors.h"
+void direct(int x) { set_error(x, outside(x)); }
+void either(int x) {
+  char *text = outside(x);
+  set_error(x, text ? text : "none");
+}
+void built(int x) {
+  char text[8];
+  text[0] = '%';
+  set_error(x, text);
+}
+void through_a_comma(int x) { (outside(x), set_error)(x, outside(x)); }
+void fixed(int x) { set_error(x, "%s", outside(x)); }
+void with_arguments(int x) { set_error(x, outside(x), x); }
+)cpp"}});
+  CHECK(lines(found) == Lines{"use.c:10", "use.c:12", "use.c:2", "use.c:5"});
+  REQUIRE_FALSE(found.empty());
+  CHECK(mentions(found.front(), "built passes 'text' to set_error"));
+  CHECK(found.front().entities == std::vector<std::string>{"set_error", "text"});
+}
+
+TEST_CASE("inferred-format-string: literal text by any route is fine",
+          "[check][inferred-format]") {
+  const auto found = formats({{"names.c", R"cpp(#include "errors.h"
+const char *name_of(int x) { return x ? "one" : "two"; }
+)cpp"},
+                              {"use.c", R"cpp(#include "errors.h"
+#include <string.h>
+#include <errno.h>
+const char *name_of(int x);
+static const char *const kTable[] = {"a", "b"};
+struct Entry { int id; const char *text; };
+static const struct Entry kEntries[] = {{1, "a"}, {2, "b"}};
+void literal(int x) {
+  const char *local = "a";
+  if (x) local = "b";
+  set_error(x, local);
+  set_error(x, name_of(x));
+  set_error(x, kTable[x]);
+  set_error(x, kEntries[x].text);
+  set_error(x, 0);
+  set_error(x, __func__);
+  set_error(x, strerror(errno));
+}
+)cpp"}});
+  CHECK(lines(found) == Lines{});
+}
+
+TEST_CASE("inferred-format-string: a parameter handed on is judged by its "
+          "callers",
+          "[check][inferred-format]") {
+  const auto found = formats({{"relay.cpp", R"cpp(#include "errors.h"
+void outside_text(const char *m) { set_error(1, m); }
+void literal_text(const char *m) { set_error(1, m); }
+void literal_percent(const char *m) { set_error(1, m); }
+void no_callers(const char *m) { set_error(1, m); }
+)cpp"},
+                              {"use.cpp", R"cpp(#include "errors.h"
+void outside_text(const char *m);
+void literal_text(const char *m);
+void literal_percent(const char *m);
+void calls(int x) {
+  outside_text(outside(x));
+  literal_text("plain, 100%%");
+  literal_percent("got %d");
+}
+)cpp"}});
+  CHECK(lines(found) ==
+        Lines{"relay.cpp:2", "relay.cpp:4", "relay.cpp:5 note"});
+  REQUIRE(found.size() == 3);
+  CHECK(mentions(found[0], "calls passes it 'outside(x)' at "));
+  CHECK(mentions(found[1], "a literal that holds a '%'"));
+  CHECK(mentions(found[2], "which nothing indexed calls"));
+}
+
+TEST_CASE("inferred-format-string: a call of the overridden method is a "
+          "call of the override",
+          "[check][inferred-format]") {
+  const char *const header = R"cpp(#pragma once
+struct Sink {
+  virtual ~Sink();
+  virtual void warn(const char *text) = 0;
+  virtual void fail(const char *text) = 0;
+};
+)cpp";
+  const auto found = formats({{"sink.h", header},
+                              {"sink.cpp", R"cpp(#include "errors.h"
+#include "sink.h"
+struct Middle : Sink {
+  void warn(const char *text) override;
+  void fail(const char *text) override;
+};
+struct ErrorSink : Middle {
+  void warn(const char *text) override { set_error(1, text); }
+  void fail(const char *text) override { set_error(2, text); }
+};
+Sink *make() { return new ErrorSink; }
+)cpp"},
+                              {"use.cpp", R"cpp(#include "errors.h"
+#include "sink.h"
+void f(Sink *sink, int x) {
+  sink->warn("plain");
+  sink->fail(outside(x));
+}
+)cpp"}});
+  CHECK(lines(found) == Lines{"sink.cpp:9"});
+}
+
+TEST_CASE("inferred-format-string: methods, overrides, constructors and "
+          "parameter packs",
+          "[check][inferred-format]") {
+  const auto found = formats({{"use.cpp", R"cpp(#include "errors.h"
+#include <cstdio>
+struct Log { virtual ~Log(); virtual void line(const char *f, ...) = 0; };
+struct File : Log {
+  void line(const char *f, ...) override {
+    va_list a; va_start(a, f); std::vprintf(f, a); va_end(a);
+  }
+};
+struct Failure {
+  explicit Failure(const char *f, ...) {
+    va_list a; va_start(a, f); std::vprintf(f, a); va_end(a);
+  }
+};
+template <class... A> void trace(const char *f, A... a) {
+  set_error(1, f, a...);
+}
+void calls(Log &log, int x) {
+  log.line(outside(x));
+  log.line("%s", outside(x));
+  Failure failure(outside(x));
+  trace(outside(x));
+  trace(outside(x), 1);
+  trace("plain");
+}
+)cpp"}});
+  CHECK(lines(found) == Lines{"use.cpp:18", "use.cpp:20", "use.cpp:21"});
+}
+
+TEST_CASE("inferred-format-string: a wrapper with a fixed parameter list",
+          "[check][inferred-format]") {
+  const auto found = formats({{"error.h", R"cpp(#pragma once
+struct Error {
+  Error(const void *at, const char *msg, const char *str = nullptr,
+        int pos = 0);
+  Error(int code, const char *text = nullptr);
+  char message[64];
+};
+void print_all(const double *values, int n, const char *format);
+)cpp"},
+                              {"error.cpp", R"cpp(#include "error.h"
+#include <cstdio>
+Error::Error(const void *, const char *msg, const char *str, int pos) {
+  std::snprintf(message, sizeof message, msg, str, pos);
+}
+void print_all(const double *values, int n, const char *format) {
+  for (int i = 0; i < n; ++i) std::printf(format, values[i]);
+}
+Error::Error(int code, const char *text) {
+  std::snprintf(message, sizeof message, "%d %s", code, text);
+}
+)cpp"},
+                              {"use.cpp", R"cpp(#include "error.h"
+#include "errors.h"
+void calls(int x) {
+  Error text_as_format(nullptr, outside(x));
+  Error one_argument(nullptr, outside(x), "name");
+  Error literal(nullptr, "plain");
+  Error not_a_format(1, outside(x));
+  double value = 1;
+  print_all(&value, 1, outside(x));
+}
+)cpp"}});
+  CHECK(lines(found) == Lines{"use.cpp:4"});
+}
+
+TEST_CASE("inferred-format-string: every source of an expression counts",
+          "[check][inferred-format]") {
+  // Two results, two parameters, a result and a parameter.
+  const auto found = formats({{"names.c", R"cpp(#include "errors.h"
+const char *one(int x) { return x ? "a" : "b"; }
+const char *two(int x) { return "c"; }
+const char *text(int x) { return outside(x); }
+)cpp"},
+                              {"use.c", R"cpp(#include "errors.h"
+const char *one(int x);
+const char *two(int x);
+const char *text(int x);
+void both_literal(int x) { set_error(x, x ? one(x) : two(x)); }
+void second_not(int x) { set_error(x, x ? one(x) : text(x)); }
+void first_not(int x) { set_error(x, x ? text(x) : one(x)); }
+static void pick(int x, const char *a, const char *b) {
+  set_error(x, x ? a : b);
+}
+static void pick_literal(int x, const char *a, const char *b) {
+  set_error(x, x ? a : b);
+}
+void picks(int x) {
+  pick(x, "a", text(x));
+  pick_literal(x, "a", one(x));
+}
+)cpp"}});
+  CHECK(lines(found) == Lines{"use.c:6", "use.c:7", "use.c:9"});
+}
+
+TEST_CASE("inferred-format-string: two calls one macro makes",
+          "[check][inferred-format]") {
+  const auto found = formats({{"use.c", R"cpp(#include "errors.h"
+#define TWICE(a, b) (set_error(1, outside(a), 2), set_error(2, outside(b)))
+void f(int x) { TWICE(x, x + 1); }
+)cpp"}});
+  CHECK(lines(found) == Lines{"use.c:3"});
+}
+
+TEST_CASE("inferred-format-string: a table entry is literal when the table is",
+          "[check][inferred-format]") {
+  const auto found = formats({{"use.cpp", R"cpp(#include "errors.h"
+const char *name() { return "a"; }
+struct Entry { int id; const char *text; };
+const char *const from_calls[] = {"a", outside(1)};
+const char *const from_names[] = {"a", name()};
+const char *fixed[] = {"a", "b"};
+const char *assigned[] = {"a", "b"};
+const char *filled[] = {"a", "b"};
+Entry blank = {};
+Entry kept = {1, "a"};
+void fill(const char **table);
+void write(int x) {
+  assigned[x] = outside(x);
+  blank.text = outside(x);
+  fill(filled);
+}
+void f(int x) {
+  set_error(x, from_calls[x]);
+  set_error(x, from_names[x]);
+  set_error(x, fixed[x]);
+  set_error(x, assigned[x]);
+  set_error(x, filled[x]);
+  set_error(x, blank.text);
+  set_error(x, kept.text);
+}
+)cpp"}});
+  CHECK(lines(found) ==
+        Lines{"use.cpp:18", "use.cpp:21", "use.cpp:22", "use.cpp:23"});
+}
+
+TEST_CASE("inferred-format-string: operators, lambdas and global initializers "
+          "call too",
+          "[check][inferred-format]") {
+  const auto found = formats({{"use.cpp", R"cpp(#include "errors.h"
+struct Log {
+  void operator()(const char *text) const { set_error(1, text); }
+};
+struct Failure {
+  explicit Failure(const char *text) { set_error(2, text); }
+};
+void f(int x) {
+  Log{}("plain");
+  auto relay = [](const char *text) { set_error(3, text); };
+  relay(outside(x));
+}
+Failure failure(outside(1));
+struct Holder {
+  Failure inner{"plain"};
+  Holder() { set_error(4, outside(4)); }
+};
+)cpp"}});
+  CHECK(lines(found) == Lines{"use.cpp:10", "use.cpp:16", "use.cpp:6"});
+  REQUIRE(found.size() == 3);
+  CHECK(mentions(found[2], "failure passes it 'outside(1)'"));
+}
+
+TEST_CASE("inferred-format-string: text changed through a reference",
+          "[check][inferred-format]") {
+  const auto found = formats({{"use.cpp", R"cpp(#include "errors.h"
+void fill(const char *&text);
+void look(const char *const &text);
+void filled(int x) { const char *t = "a"; fill(t); set_error(x, t); }
+void looked(int x) { const char *t = "a"; look(t); set_error(x, t); }
+void bound(int x) {
+  const char *t = "a";
+  const char *&alias = t;
+  alias = outside(x);
+  set_error(x, t);
+}
+void captured(int x) {
+  const char *t = "a";
+  auto change = [&] { t = outside(x); };
+  change();
+  set_error(x, t);
+}
+void captured_only(int x) {
+  const char *t = "a";
+  auto read = [&] { return t; };
+  read();
+  set_error(x, t);
+}
+)cpp"}});
+  CHECK(lines(found) == Lines{"use.cpp:10", "use.cpp:16", "use.cpp:4"});
+}
+
+TEST_CASE("inferred-format-string: a virtual function returns what its "
+          "overriders do",
+          "[check][inferred-format]") {
+  const auto found = formats({{"use.cpp", R"cpp(#include "errors.h"
+struct Named {
+  virtual ~Named();
+  virtual const char *fixed() const { return "a"; }
+  virtual const char *varies() const { return "a"; }
+  virtual const char *pure() const = 0;
+};
+void f(const Named &named, int x) {
+  set_error(x, named.fixed());
+  set_error(x, named.varies());
+  set_error(x, named.pure());
+}
+)cpp"},
+                              {"derived.cpp", R"cpp(#include "errors.h"
+struct Named {
+  virtual ~Named();
+  virtual const char *fixed() const { return "a"; }
+  virtual const char *varies() const { return "a"; }
+  virtual const char *pure() const = 0;
+};
+struct Derived : Named {
+  const char *fixed() const override { return "b"; }
+  const char *varies() const override { return outside(2); }
+  const char *pure() const override { return "c"; }
+};
+Named *make() { return new Derived; }
+)cpp"}});
+  CHECK(lines(found) == Lines{"use.cpp:10"});
+}
+
+TEST_CASE("inferred-format-string: a named parameter after the format is an "
+          "argument",
+          "[check][inferred-format]") {
+  const auto found = formats({{"use.c", R"cpp(#include "errors.h"
+#include <stdio.h>
+void count(const char *format, int n, ...) { printf(format, n); }
+void f(int x) { count(outside(x), 42); }
+)cpp"}});
+  CHECK(lines(found) == Lines{});
+}
+
+TEST_CASE("inferred-format-string: a header's static function is one per TU",
+          "[check][inferred-format]") {
+  const auto found = formats({{"log.h", R"cpp(#pragma once
+#include "errors.h"
+#include <stdarg.h>
+#include <stdio.h>
+static void say(const char *text, ...) {
+#ifdef FORMATS
+  va_list ap;
+  va_start(ap, text);
+  vprintf(text, ap);
+  va_end(ap);
+#else
+  puts(text);
+#endif
+}
+static void relay(int x, const char *text) { set_error(x, text); }
+static void unused(int x, const char *text) { set_error(x, text); }
+)cpp"},
+                              {"formats.c", R"cpp(#define FORMATS
+#include "log.h"
+void f(int x) { say(outside(x)); relay(x, "a"); }
+)cpp"},
+                              {"prints.c", R"cpp(#include "log.h"
+void g(int x) { say(outside(x)); }
+)cpp"}});
+  // relay's copy in prints.c has no caller, the other a harmless one.
+  CHECK(lines(found) == Lines{"formats.c:3", "log.h:16 note"});
+}
+
+TEST_CASE("inferred-format-string: a wrapper that drops its arguments",
+          "[check][inferred-format]") {
+  const auto found = formats({{"use.c", R"cpp(#include "errors.h"
+#include <stdarg.h>
+void tell(int brief, const char *format, int n) {
+  if (brief) set_error(1, format);
+  else set_error(1, format, n);
+}
+void quiet(int brief, const char *format, int n) {
+  if (brief) set_error(1, format);
+  else set_error(1, format, n);
+}
+void f(int x) { tell(x, outside(x), 3); quiet(x, "%d items", 3); }
+)cpp"}});
+  CHECK(lines(found) == Lines{"use.c:4"});
+  REQUIRE(found.size() == 1);
+  CHECK(mentions(found[0], "f passes it 'outside(x)'"));
+}
+
+TEST_CASE("inferred-format-string: generic lambdas and default arguments",
+          "[check][inferred-format]") {
+  const auto found = formats({{"use.cpp", R"cpp(#include "errors.h"
+int note(int x) { set_error(x, "a"); return x; }
+int defaulted(int x = (set_error(1, outside(1)), 0));
+void f(int x) {
+  auto generic = [](auto value) { set_error(1, outside(value)); };
+  generic(x);
+  auto never = [](auto value) { set_error(1, outside(value)); };
+  defaulted();
+  defaulted();
+  defaulted(note(x));
+  auto outer = [](auto value) {
+    auto name = [value] { return value ? "one" : "two"; };
+    set_error(1, name());
+    auto text = [value] { return outside(value); };
+    set_error(1, text());
+  };
+  outer(x);
+}
+struct Holder { int code = (set_error(1, outside(2)), 0); };
+struct First : Holder { First() {} First(int) {} };
+template <int N> void inherits(int n = (set_error(1, outside(N)), 0));
+template <int N> void inherits(int n) {}
+void g() {
+  inherits<2>();
+  auto lambda = [](auto value, int n = (set_error(1, outside(sizeof(value))),
+                                        0)) {};
+  lambda(1);
+}
+const char *table[] = {"plain"};
+void change(int n = (table[0] = outside(1), 0));
+void h() { change(); set_error(1, table[0]); }
+)cpp"}});
+  CHECK(lines(found) == Lines{"use.cpp:15", "use.cpp:19", "use.cpp:21",
+                              "use.cpp:25", "use.cpp:31", "use.cpp:3",
+                              "use.cpp:5"});
+  // The scope is what holds the text, not who uses it.
+  for (const Diagnostic &d : found)
+    if (mentions(d, "'outside(1)'"))
+      CHECK(d.scope.find("defaulted") != std::string::npos);
+}
+
+TEST_CASE("inferred-format-string: a buffer is no argument list where va_list "
+          "is a char pointer",
+          "[check][inferred-format]") {
+  // No header: the target has none here.
+  const FactFixture files({{"use.cpp", R"cpp(
+using va_list = __builtin_va_list;
+void make_v(char *out, const char *format, va_list list)
+    __attribute__((format(printf, 2, 0)));
+void make(char *out, const char *format, ...) {
+  va_list list;
+  __builtin_va_start(list, format);
+  make_v(out, format, list);
+  __builtin_va_end(list);
+}
+void relay(const char *format, va_list list) { make_v(0, format, list); }
+extern const char *text;
+void f(char *out, va_list list) {
+  make(out, text);
+  relay(text, list);
+}
+)cpp"}},
+                          {"--target=x86_64-pc-windows-msvc"});
+  CHECK(lines(files.run("inferred-format-string")) == Lines{"use.cpp:14"});
+}
+
+TEST_CASE("inferred-format-string: either form of a plural translation",
+          "[check][inferred-format]") {
+  const auto found = formats({{"use.c", R"cpp(#include "errors.h"
+char *ngettext(const char *one, const char *many, unsigned long n);
+char *dcngettext(const char *domain, const char *one, const char *many,
+                 unsigned long n, int category)
+    __attribute__((format_arg(2))) __attribute__((format_arg(3)));
+void f(int x) {
+  set_error(x, ngettext("one", "many", x));
+  set_error(x, ngettext("one", outside(x), x));
+  set_error(x, dcngettext("d", outside(x), "many", x, 1));
+  set_error(x, dcngettext("d", "one", outside(x), x, 1));
+  set_error(x, dcngettext("d", "one", "many", x, 1));
+}
+)cpp"}});
+  CHECK(lines(found) == Lines{"use.c:10", "use.c:8", "use.c:9"});
+}
+
+TEST_CASE("inferred-format-string: a definition nobody could parse",
+          "[check][inferred-format]") {
+  const std::map<std::string, std::string> files = {
+      {"use.c", R"cpp(#include "errors.h"
+const char *name(int x);
+const char *text(int x) { return outside(x); }
+void f(int x) { set_error(x, name(x)); set_error(x, text(x)); }
+)cpp"},
+      {"name.c", "int broken( { ;\n"}};
+  const auto found = formats(files);
+  REQUIRE(found.size() == 2);
+  for (const Diagnostic &d : found)
+    CHECK(d.note == mentions(d, "'name(x)'"));
+
+  // What another witness proves stays a warning.
+  const auto proven = formats({{"use.c", R"cpp(#include "errors.h"
+const char *name(int x);
+const char *text(int x) { return outside(x); }
+static void report(const char *text) { set_error(1, text); }
+static void either(int x, const char *text) {
+  set_error(1, x ? text : name(x));
+}
+void f(int x) {
+  report("%d");
+  report(name(x));
+  either(x, text(x));
+}
+)cpp"},
+                               {"name.c", "int broken( { ;\n"}});
+  CHECK(lines(proven) == Lines{"use.c:4", "use.c:6"});
+}
+
+TEST_CASE("inferred-format-string: a call without arguments says nothing about "
+          "one with them",
+          "[check][inferred-format]") {
+  const auto found = formats({{"use.cpp", R"cpp(#include "errors.h"
+void tell(bool brief, const char *format, int n = 0) {
+  if (brief) set_error(1, format);
+  else set_error(1, format, n);
+}
+void relay(const char *text) { tell(true, text); }
+void with(const char *text) { tell(false, text, 1); }
+void report(const char *text) { set_error(1, text); }
+void picks(bool brief, const char *format, int n = 0) {
+  if (brief) report(format);
+  else set_error(1, format, n);
+}
+void harmless(const char *text) { picks(true, text); }
+void f(int x) { relay(outside(x)); with("%d"); harmless("hi"); }
+)cpp"}});
+  CHECK(lines(found) == Lines{"use.cpp:6"});
+}
+
+TEST_CASE("inferred-format-string: tables that hold parameters and each other",
+          "[check][inferred-format]") {
+  std::string chain = "#include \"errors.h\"\n"
+                      "const char *const t0[] = {outside(1)};\n";
+  for (int i = 1; i < 3000; ++i)
+    chain += "const char *const t" + std::to_string(i) + "[] = {t" +
+             std::to_string(i - 1) + "[0]};\n";
+  const auto found = formats({{"chain.cpp",
+                               chain + "void c(int x) { "
+                                       "set_error(x, t2999[0]); }\n"},
+                              {"use.cpp", R"cpp(#include "errors.h"
+extern const char *const second[];
+const char *const first[] = {outside(1), second[0]};
+const char *const second[] = {first[0]};
+void other(const char *);
+void cycle(int x) { set_error(x, first[x]); set_error(x, second[x]); }
+void holds(const char *text) {
+  static const char *const table[] = {text};
+  other(table[0]);
+  auto inner = [](const char *) { set_error(1, table[0]); };
+  inner("a");
+}
+void g(int x) { holds(outside(x)); }
+)cpp"}});
+  CHECK(lines(found) ==
+        Lines{"chain.cpp:3002", "use.cpp:10", "use.cpp:6", "use.cpp:6"});
+}
+
+TEST_CASE("inferred-format-string: long chains of assignments stay cheap",
+          "[check][inferred-format]") {
+  std::string text = "#include \"errors.h\"\nvoid f(int x) {\n"
+                     "const char *p0 = outside(x);\n";
+  for (int i = 1; i < 200; ++i) {
+    const std::string from = "p" + std::to_string(i - 1);
+    const std::string to = "p" + std::to_string(i);
+    text += "const char *" + to + " = " + from + ";\n";
+    for (int j = 0; j < 4; ++j)
+      text += to + " = " + from + " + " + std::to_string(j) + ";\n";
+  }
+  const auto found = formats({{"use.c", text + "set_error(x, p199);\n}\n"}});
+  CHECK(found.size() == 1);
+}
+
+TEST_CASE("inferred-format-string: the scope of a finding does not depend on "
+          "where the project is",
+          "[check][inferred-format]") {
+  const std::map<std::string, std::string> files = {
+      {"use.c", R"cpp(#include "errors.h"
+static void hidden(int x) { set_error(x, outside(x)); }
+void f(int x) { hidden(x); }
+)cpp"}};
+  const auto here = formats(files);
+  const auto there = formats(files);
+  REQUIRE(here.size() == 1);
+  REQUIRE(there.size() == 1);
+  CHECK(here[0].callLocation != there[0].callLocation);
+  CHECK_FALSE(here[0].scope.empty());
+  CHECK(here[0].scope == there[0].scope);
+}
+
+TEST_CASE("inferred-format-string: annotated functions and functions that "
+          "are not wrappers are left alone",
+          "[check][inferred-format]") {
+  const auto found = formats({{"use.c", R"cpp(#include "errors.h"
+#include <stdio.h>
+__attribute__((format(printf, 1, 2))) void annotated(const char *f, ...);
+void puts_it(const char *text, ...) { fputs(text, stdout); }
+void logs(const char *text) { printf("%s", text); }
+void two_formats(const char *format) { set_error(1, format, 5); }
+void calls(int x) {
+  two_formats(outside(x));
+  annotated(outside(x));
+  puts_it(outside(x));
+  logs(outside(x));
+  printf(outside(x));
+}
+)cpp"}});
+  CHECK(lines(found) == Lines{});
+}
+
+TEST_CASE("inferred-format-string: the checkpoint journal is not used",
+          "[check][inferred-format]") {
+  FactFixture fixture({{"errors.h", kErrorsHeader},
+                       {"errors.c", kErrorsSource},
+                       {"use.c", "#include \"errors.h\"\n"
+                                 "void f(int x) { set_error(x, outside(x)); }"
+                                 "\n"}});
+  const std::string journal = fixture.dir + "/run.vycj";
+  const Lines expected{"use.c:2"};
+  CHECK(lines(fixture.run("inferred-format-string", journal)) == expected);
+  CHECK_FALSE(llvm::sys::fs::exists(journal));
+  CHECK(lines(fixture.run("inferred-format-string", journal)) == expected);
+}

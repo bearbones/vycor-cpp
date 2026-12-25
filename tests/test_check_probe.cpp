@@ -447,6 +447,12 @@ void multi() {
     REQUIRE(filesWithPhase2Findings(every.diags).size() == 1);
     CHECK(keysOf(elided.diags) == keysOf(every.diags));
     CHECK(elided.report.secondParses == 1);
+    // With index-only checks alone, no parse could add a finding.
+    AnalysisOptions indexOnly;
+    indexOnly.enableAdlDiag = false;
+    indexOnly.enableCtadDiag = false;
+    indexOnly.enableSpecializationDiag = false;
+    CHECK(runWith(*compDb, {multi}, indexOnly, true).report.secondParses == 0);
   }
 }
 
@@ -752,4 +758,37 @@ TEST_CASE("ProbeEvaluator clears a TU only when nothing could be reported",
         {"Lib::scale", {"Lib::V", "int"}, {"Lib::V", "double"}});
     CHECK_FALSE(quiet.needsAnalysis(withFiles(probe, {"/p/core.hpp"})));
   }
+}
+
+TEST_CASE("An index-only run still parses a replayed TU again",
+          "[CheckProbe][checkpoint]") {
+  // The second phase has nothing to report, so a TU parsed in this run is
+  // not parsed twice. One replayed from the journal is: its header changed,
+  // which the journal cannot see.
+  ProbeFixture fx;
+  fx.write("mid.hpp", "#pragma once\n");
+  fx.tu("via_mid.cpp", "#include \"mid.hpp\"\nint viaMid() { return 1; }\n");
+  auto compDb = fx.db();
+  const auto files = fx.files();
+  const std::string viaMid = fx.absDir + "/via_mid.cpp";
+  CheckpointFile journal(fx.absDir + "/../check_probe_index_only.vycj");
+  AnalysisOptions opts;
+  opts.enableAdlDiag = false;
+  opts.enableCtadDiag = false;
+  opts.enableSpecializationDiag = false;
+  opts.enableOdrDiag = true;
+  opts.checkpointPath = journal.path;
+  const auto statusOf = [&](const Run &run) {
+    for (const auto &[file, outcome] : run.report.tus)
+      if (file == viaMid)
+        return outcome.status;
+    return TuStatus::Skipped;
+  };
+  CHECK(statusOf(runWith(compDb, files, opts, /*elide=*/true)) ==
+        TuStatus::Indexed);
+
+  fx.write("mid.hpp", "#pragma once\nint broken( { ;\n");
+  fx.write("unrelated_0.cpp", "int unrelated0() { return 100; }\n");
+  CHECK(statusOf(runWith(compDb, files, opts, /*elide=*/true)) ==
+        TuStatus::Partial);
 }

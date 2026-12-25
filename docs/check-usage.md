@@ -72,7 +72,9 @@ project with few findings costs about one parse per translation unit; `-v`
 prints the count. `callback-under-lock` and organization per-TU checks read
 every translation unit in the second phase and bring back the second parse
 for all of them. A file that the compilation database compiles under
-several commands is always parsed in both phases.
+several commands is parsed in both phases whenever a second-phase check is
+enabled. With index-only checks alone nothing is parsed twice, except what
+a resumed run restores from its checkpoint.
 For a long run, supply a checkpoint to resume completed work after interruption.
 
 ```sh
@@ -87,7 +89,10 @@ from the journal is parsed in the second phase unless its second-phase
 result is restored too. A TU that repeatedly crashes can be marked poisoned
 and skipped on resume. The journal holds a lock at
 `<file>.lock`. A second run that encounters the lock proceeds without the
-journal. Individual checks document when they require fresh parses.
+journal. Individual checks document when they require fresh parses; enabling
+one of them (`abi-layout-divergence`, `callback-under-lock`, `isa-leak`, the
+noexcept checks, `exception-boundary-escape`, `inferred-format-string`) turns
+the journal off for the run.
 
 Use `--isolate-workers --workers N` to run parses in subprocesses.
 `--worker-timeout <seconds>` kills a worker that starts no new TU for that

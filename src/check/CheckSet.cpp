@@ -135,6 +135,11 @@ const std::vector<CheckInfo> &builtinChecks() {
        "(a potential deadlock)",
        /*defaultOn=*/false,
        {"compute-heavy"}},
+      {"inferred-format-string",
+       "Non-literal text passed as the format of a printf-style wrapper "
+       "that has no format attribute, inferred across TUs",
+       /*defaultOn=*/false,
+       {}},
   };
   return checks;
 }

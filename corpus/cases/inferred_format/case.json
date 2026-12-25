@@ -1,0 +1,53 @@
+{
+ "schema": 1,
+ "title": "Text that is not a literal used as the format of printf-style wrappers without a format attribute, inferred across two TUs (check inferred-format-string): a wrapper over a va_list wrapper, a call through a comma macro, a one-argument relay whose caller in the other TU passes outside text; literal text by every route, \"%s\", and a call with arguments are not reported",
+ "sources": [
+  "errors.cpp",
+  "verify.cpp"
+ ],
+ "queries": [
+  {
+   "id": "inferred-format-string",
+   "argv": [
+    "check",
+    "--checks=-all,inferred-format-string",
+    "--threads",
+    "1"
+   ],
+   "expect": {
+    "exit": 1,
+    "lines": {
+     "present": [
+      "verify\\.cpp:5:3: \\[inferred-format-string\\] Text that is not a literal is used as a format string: check_sender passes 'name \\? name : \\\"<unknown>\\\"' to set_error, which hands it to a printf-style function as the format, and no argument follows it\\.",
+      "errors\\.cpp:28:36: \\[inferred-format-string\\] .* report passes 'message' to set_error, .* 'message' is a parameter of report, and relay_subject passes it 'subject_name\\(certificate\\)' at .*verify\\.cpp:8:39\\."
+     ],
+     "absent": [
+      "check_sender_fixed passes",
+      "report_fixed passes",
+      "literals_only passes",
+      "has_an_argument passes"
+     ]
+    }
+   }
+  },
+  {
+   "id": "off-by-default",
+   "argv": [
+    "check",
+    "--threads",
+    "1"
+   ],
+   "expect": {
+    "exit": 0,
+    "lines": {
+     "present": [
+      "no issues found"
+     ],
+     "absent": [
+      "inferred-format-string"
+     ]
+    }
+   }
+  }
+ ]
+}
