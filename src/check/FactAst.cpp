@@ -189,6 +189,19 @@ std::string reportScope(const clang::Decl *decl) {
   return "";
 }
 
+// What `if constexpr` leaves out.
+static const clang::Stmt *discardedBranch(const clang::Stmt *stmt) {
+  const auto *branch = llvm::dyn_cast<clang::IfStmt>(stmt);
+  if (!branch || !branch->isConstexpr())
+    return nullptr;
+  const auto *value = llvm::dyn_cast<clang::ConstantExpr>(branch->getCond());
+  if (!value || !value->hasAPValueResult() ||
+      !value->getAPValueResult().isInt())
+    return nullptr;
+  return value->getAPValueResult().getInt().getBoolValue() ? branch->getElse()
+                                                          : branch->getThen();
+}
+
 void forEachStmt(const clang::Stmt *root,
                  llvm::function_ref<void(const clang::Stmt *)> fn) {
   if (!root)
@@ -207,6 +220,17 @@ void forEachStmt(const clang::Stmt *root,
       for (const clang::Expr *init : lambda->capture_inits())
         if (init)
           children.push_back(init);
+    } else if (const auto *pick =
+                   llvm::dyn_cast<clang::GenericSelectionExpr>(stmt);
+               pick && !pick->isResultDependent()) {
+      children.push_back(pick->getResultExpr());
+    } else if (const auto *pick = llvm::dyn_cast<clang::ChooseExpr>(stmt);
+               pick && !pick->isConditionDependent()) {
+      children.push_back(pick->getChosenSubExpr());
+    } else if (const clang::Stmt *dropped = discardedBranch(stmt)) {
+      for (const clang::Stmt *child : stmt->children())
+        if (child && child != dropped)
+          children.push_back(child);
     } else {
       for (const clang::Stmt *child : stmt->children())
         if (child)

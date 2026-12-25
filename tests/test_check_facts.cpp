@@ -1769,6 +1769,17 @@ void set(Part &b) { b.p = new int[3]; }
   CHECK(find(drop + "void f(Big &b) { external(&b); }") == Lines{});
   CHECK(find("void drop(Big &b) {\n free(b.part.p); }\n"
              "void f(Big &b) { external(&b); }") == Lines{});
+  CHECK(find(drop + "Box library(); void f() { Box b = library(); }") ==
+        Lines{});
+  CHECK(find(drop + "struct Many { Box all[2]; }; void external(Many &);\n"
+                    "void f(Many &m) { external(m); }") == Lines{});
+  CHECK(find(drop + "void f(Box &b) { int *&r{b.p}; r = nullptr; }") ==
+        Lines{});
+  // A body that sees the type only as incomplete is still a body.
+  CHECK(lines(allocators({{"a.cpp", start + drop +
+                                        "void f(Box &b) { external(&b); }"},
+                          {"b.cpp", "struct Box; void external(Box *) {}"}})) ==
+        found);
   CHECK(find(drop + "void f(Box &b) { b.decode(); }\n"
                     "void Box::decode() { p = nullptr; }") == found);
 }
@@ -1819,6 +1830,31 @@ void *grow(void) { void *p = vmalloc_noprof(3); return krealloc(p, 4, 0); }
 )cpp"}});
   CHECK(lines(found) == Lines{"a.cpp:17", "a.cpp:19", "a.cpp:4", "a.cpp:6",
                               "a.cpp:8", "k.c:4"});
+}
+
+TEST_CASE("allocator-mismatch: code that is left out, references, contents",
+          "[check][allocator-mismatch]") {
+  const auto found = allocators({{"a.cpp", R"cpp(
+#include <cstdlib>
+void left_out() { char *p = new char[3]; if constexpr (sizeof(int) == 1) free(p); else delete[] p; }
+void kept() { char *p = new char[3]; if constexpr (sizeof(int) == 4) free(p); else delete[] p; }
+void rebound(char *p) { char *&r = p; free(r); r = new char[2]; delete[] r; }
+void if_text(char *p) { if (*p) free(p); }
+void if_first(char *p) { if (p[0]) free(p); }
+void f() { char *p = new char[4]{}; if_text(p); if_first(p); delete[] p; }
+struct Transfer { Transfer(char *p) { free(p); } };
+void g() { char *p = new char[4]; Transfer t(p); }
+)cpp"},
+                                 {"b.c", R"cpp(
+void *vmalloc(unsigned long); void vfree(void *); void kfree(void *);
+struct A { int a; }; void *krealloc_array(void *, unsigned long, unsigned long, int);
+#define drop(p) _Generic((p), struct A *: vfree(p), default: kfree(p))
+void f(void) { struct A *a = vmalloc(3); drop(a); }
+void g(void) { int *a = vmalloc(3); drop(a); }
+void *h(void) { int *a = vmalloc(3); return krealloc_array(a, 1, 2, 3); }
+)cpp"}});
+  CHECK(lines(found) ==
+        Lines{"a.cpp:10", "a.cpp:4", "b.c:6", "b.c:7"});
 }
 
 TEST_CASE("allocator-mismatch: what decides whether a function releases",

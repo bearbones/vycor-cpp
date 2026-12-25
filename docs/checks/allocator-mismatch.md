@@ -54,8 +54,9 @@ of a family the release does not accept. One value of unknown origin, or
 one the release accepts, is enough to stay silent. A member's value becomes
 unknown when its address is taken, it is bound to a non-const reference, or
 its object is given, by a pointer or reference that is not const, to a
-function, a method or a constructor whose body is not indexed. For a virtual
-function, the body of one overrider is enough.
+function, a method or a constructor whose body is not indexed, or is
+returned by one. For a virtual function, the body of one overrider is
+enough.
 
 A function releases its parameter when it does so on every path, or only
 tests that parameter, or a count it holds (`if (--n->refs == 0)`), first.

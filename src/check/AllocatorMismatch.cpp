@@ -88,9 +88,11 @@ Release releaseFamily(llvm::StringRef name) {
   return llvm::StringSwitch<Release>(name)
       .Case("free", {kMalloc, "free"})
       .Case("realloc", {kMalloc, "realloc"})
+      .Case("reallocarray", {kMalloc, "reallocarray"})
       .Case("kfree", {kKmalloc, "kfree"})
       .Case("kfree_sensitive", {kKmalloc, "kfree_sensitive"})
       .Case("krealloc", {kKmalloc, "krealloc"})
+      .Case("krealloc_array", {kKmalloc, "krealloc_array"})
       .Case("vfree", {kVmalloc, "vfree"})
       .Case("kvfree", {kKmalloc | kVmalloc | kKvmalloc, "kvfree"})
       .Default({});
@@ -224,7 +226,9 @@ private:
         pointerFields(base.getType()->getAsRecordDecl(), nodes, depth + 1);
     for (const clang::FieldDecl *field : record->fields()) {
       if (!isObjectPointer(field->getType()))
-        pointerFields(field->getType()->getAsRecordDecl(), nodes, depth + 1);
+        pointerFields(context_.getBaseElementType(field->getType())
+                          ->getAsRecordDecl(),
+                      nodes, depth + 1);
       else if (std::string node = fieldNode(field); !node.empty())
         nodes.push_back(std::move(node));
     }
@@ -268,7 +272,8 @@ private:
   }
 
   // A callee whose body no TU may have can store to the members of what it is
-  // given, and of its own object. The analysis knows which have one.
+  // given, of its own object and of what it returns. The analysis knows which
+  // have one.
   void mayFill(const clang::FunctionDecl *callee,
                llvm::ArrayRef<const clang::Expr *> args) {
     const clang::FunctionDecl *body = nullptr;
@@ -285,6 +290,9 @@ private:
     if (const auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(callee);
         method && changesObject(method))
       filled(key, method->getParent());
+    if (const clang::RecordDecl *record =
+            callee->getReturnType()->getAsRecordDecl())
+      filled(key, record);
   }
 
   bool changesObject(const clang::CXXMethodDecl *method) const {
@@ -383,7 +391,7 @@ private:
       const auto *var = llvm::dyn_cast<clang::VarDecl>(ref->getDecl());
       if (!var || llvm::isa<clang::ParmVarDecl>(var) ||
           var->hasGlobalStorage() || var->getDeclContext() != fn_ ||
-          unclear_.contains(var))
+          var->getType()->isReferenceType() || unclear_.contains(var))
         return unknown();
       if (auto it = known_.find(var); it != known_.end())
         return it->second;
@@ -437,11 +445,17 @@ private:
             always = false;
           } else if (llvm::isa<clang::MemberExpr>(inner)) {
             ++members;
+          } else if (llvm::isa<clang::ArraySubscriptExpr>(inner)) {
+            ++members; // if (*p): what it holds may say what it is
           } else if (const auto *op =
                          llvm::dyn_cast<clang::UnaryOperator>(inner)) {
+            members += op->getOpcode() == clang::UO_Deref;
             if (op->isIncrementDecrementOp())
               forEachStmt(op->getSubExpr(), [&](const clang::Stmt *part) {
-                counted += llvm::isa<clang::MemberExpr>(part);
+                const auto *deref = llvm::dyn_cast<clang::UnaryOperator>(part);
+                counted += llvm::isa<clang::MemberExpr,
+                                     clang::ArraySubscriptExpr>(part) ||
+                           (deref && deref->getOpcode() == clang::UO_Deref);
               });
           }
         });
@@ -459,9 +473,13 @@ private:
     start(fn, fn);
     const auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(fn);
     if ((method && changesObject(method)) ||
+        fn->getReturnType()->isRecordType() ||
         std::any_of(fn->param_begin(), fn->param_end(),
                     [&](const clang::ParmVarDecl *param) {
-                      return assignable(param->getType()) != nullptr;
+                      // Its type may be complete only for the caller.
+                      const clang::QualType to =
+                          param->getType()->getPointeeType();
+                      return !to.isNull() && to->isRecordType();
                     }))
       defines(fn);
     // The program's own strndup, for the other TUs that call it.
@@ -487,8 +505,7 @@ private:
   // sight (their address taken, bound to a reference, changed in place).
   void survey(const clang::Stmt *stmt) {
     const auto local = [](const clang::Expr *expr) -> const clang::VarDecl * {
-      const auto *ref =
-          llvm::dyn_cast<clang::DeclRefExpr>(expr->IgnoreParens());
+      const auto *ref = llvm::dyn_cast<clang::DeclRefExpr>(place(expr));
       return ref ? llvm::dyn_cast<clang::VarDecl>(ref->getDecl()) : nullptr;
     };
     if (const auto *decls = llvm::dyn_cast<clang::DeclStmt>(stmt)) {
@@ -630,12 +647,31 @@ private:
       readCall(call);
     } else if (const auto *made =
                    llvm::dyn_cast<clang::CXXConstructExpr>(stmt)) {
-      mayFill(made->getConstructor(), {made->getArgs(), made->getNumArgs()});
+      const llvm::ArrayRef<const clang::Expr *> args(made->getArgs(),
+                                                     made->getNumArgs());
+      mayFill(made->getConstructor(), args);
+      hand(made->getConstructor(), args, made);
+    }
+  }
+
+  // The object an lvalue names: without parentheses, the braces of
+  // T &r{x} and casts from one reference to another.
+  static const clang::Expr *place(const clang::Expr *expr) {
+    while (true) {
+      expr = expr->IgnoreParens();
+      const auto *list = llvm::dyn_cast<clang::InitListExpr>(expr);
+      const auto *cast = llvm::dyn_cast<clang::CastExpr>(expr);
+      if (list && list->getNumInits() == 1)
+        expr = list->getInit(0);
+      else if (cast && cast->isGLValue() && cast->getSubExpr()->isGLValue())
+        expr = cast->getSubExpr();
+      else
+        return expr;
     }
   }
 
   static const clang::FieldDecl *pointerField(const clang::Expr *expr) {
-    expr = expr->IgnoreParens();
+    expr = place(expr);
     const clang::ValueDecl *decl = nullptr;
     if (const auto *ref = llvm::dyn_cast<clang::DeclRefExpr>(expr)) {
       decl = ref->getDecl(); // &Image::data, or a name bound to a member
@@ -774,11 +810,18 @@ private:
     }
     if (allocatesOrReleases(callee))
       return;
-    const llvm::StringRef key = names_.key(callee);
     const llvm::ArrayRef<const clang::Expr *> args = argumentsOf(call, callee);
     mayFill(callee, args);
-    if (names_.inSystemHeader(callee->getLocation()) || isDispatched(call))
+    if (!isDispatched(call))
+      hand(callee, args, call);
+  }
+
+  void hand(const clang::FunctionDecl *callee,
+            llvm::ArrayRef<const clang::Expr *> args,
+            const clang::Expr *call) {
+    if (names_.inSystemHeader(callee->getLocation()))
       return;
+    const llvm::StringRef key = names_.key(callee);
     const size_t count = std::min<size_t>(args.size(), callee->getNumParams());
     for (unsigned i = 0; i < count; ++i) {
       const clang::Expr *arg = args[i];
