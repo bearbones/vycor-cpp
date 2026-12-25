@@ -155,6 +155,11 @@ const std::vector<CheckInfo> &builtinChecks() {
        "delete, new[] and delete), across TUs",
        /*defaultOn=*/false,
        {}},
+      {"uninitialized-callback-field",
+       "A function-pointer member left as uncleared memory by a factory and "
+       "read elsewhere, across TUs",
+       /*defaultOn=*/false,
+       {}},
   };
   return checks;
 }

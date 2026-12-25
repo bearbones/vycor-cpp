@@ -18,6 +18,7 @@
 #include "vycor/check/GlobalIndex.h"
 #include "vycor/check/Indexer.h"
 #include "vycor/check/InferredFormat.h"
+#include "vycor/check/CallbackField.h"
 #include "vycor/check/AllocatorMismatch.h"
 #include "vycor/check/ErrorPointer.h"
 #include "vycor/check/VoidContext.h"
@@ -161,6 +162,8 @@ const std::vector<FactCheck> &factChecks() {
        analyzeErrorPointers},
       {"allocator-mismatch", collectAllocatorFacts,
        analyzeAllocators},
+      {"uninitialized-callback-field", collectCallbackFieldFacts,
+       analyzeCallbackFields},
   };
   return checks;
 }

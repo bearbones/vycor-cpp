@@ -1,0 +1,38 @@
+{
+ "schema": 1,
+ "title": "A factory that returns an object from malloc without setting a function-pointer member another TU reads (check uninitialized-callback-field), the memory coming through a wrapper and other members being set by a helper in the other TU; a factory that sets every one, and one that clears the memory, are not reported",
+ "sources": [
+  "factories.cpp",
+  "kem.cpp"
+ ],
+ "queries": [
+  {
+   "id": "uninitialized-callback-field",
+   "argv": ["check", "--checks=-all,uninitialized-callback-field", "--threads", "1"],
+   "expect": {
+    "exit": 1,
+    "lines": {
+     "present": [
+      "factories\\.cpp:16:\\d+: \\[uninitialized-callback-field\\] A function pointer is left uninitialized: kem_second returns a 'Kem' from memory that is not cleared and never sets 'encaps_derand', which kem_encaps_derand reads at .*kem\\.cpp:14:\\d+\\. 1 of the 2 functions that allocate one set it\\."
+     ],
+     "absent": [
+      "kem_first",
+      "kem_cleared",
+      "never sets 'encaps',"
+     ]
+    }
+   }
+  },
+  {
+   "id": "off-by-default",
+   "argv": ["check", "--threads", "1"],
+   "expect": {
+    "exit": 0,
+    "lines": {
+     "present": ["no issues found"],
+     "absent": ["uninitialized-callback-field"]
+    }
+   }
+  }
+ ]
+}

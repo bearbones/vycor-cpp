@@ -1926,3 +1926,433 @@ void drop(Owner &o) {
 )cpp"}});
   CHECK(lines(found) == Lines{});
 }
+
+
+// ---------------------------------------------------------------------------
+// uninitialized-callback-field
+// ---------------------------------------------------------------------------
+
+namespace {
+std::vector<Diagnostic>
+callbackFields(const std::map<std::string, std::string> &f) {
+  return FactFixture(f).run("uninitialized-callback-field");
+}
+const char *const kOpsHeader = R"cpp(#pragma once
+struct Ops {
+  int id;
+  void (*open)(int);
+  void (*close)(int);
+  void (*unused)(int);
+};
+void do_open(int);
+void do_close(int);
+void set_close(Ops *ops);
+void set_close_deeper(Ops *ops);
+void only_reads(const Ops *ops);
+void outside(Ops *ops);
+Ops *make_and_leave_close();
+)cpp";
+const char *const kOpsUse = R"cpp(#include "ops.h"
+void use(Ops *ops) {
+  if (ops->close) ops->close(ops->id);
+  ops->open(1);
+}
+void set_close(Ops *ops) { ops->close = do_close; }
+void set_close_deeper(Ops *ops) { set_close(ops); }
+void only_reads(const Ops *ops) { if (ops->id) do_open(ops->id); }
+)cpp";
+} // namespace
+
+TEST_CASE("callback-field: a member no code sets on the returned object",
+          "[check][callback-field]") {
+  const auto found = callbackFields({{"ops.h", kOpsHeader},
+                                     {"use.cpp", kOpsUse},
+                                     {"make.cpp", R"cpp(#include "ops.h"
+#include <stdlib.h>
+#include <string.h>
+Ops *left() {
+  Ops *ops = (Ops *)malloc(sizeof(Ops));
+  if (!ops) return 0;
+  ops->open = do_open;
+  only_reads(ops);
+  return ops;
+}
+Ops *all_here() {
+  Ops *ops = (Ops *)malloc(sizeof(Ops));
+  ops->open = do_open; ops->close = 0;
+  return ops;
+}
+Ops *by_helper() {
+  Ops *ops = (Ops *)malloc(sizeof(Ops));
+  ops->open = do_open; set_close_deeper(ops);
+  return ops;
+}
+Ops *cleared() {
+  Ops *ops = (Ops *)malloc(sizeof(Ops));
+  memset(ops, 0, sizeof(*ops));
+  ops->open = do_open;
+  return ops;
+}
+Ops *copied(const Ops &from) {
+  Ops *ops = (Ops *)malloc(sizeof(Ops));
+  *ops = from;
+  return ops;
+}
+Ops *unknown_helper() {
+  Ops *ops = (Ops *)malloc(sizeof(Ops));
+  ops->open = do_open; outside(ops);
+  return ops;
+}
+Ops *from_calloc() {
+  Ops *ops = (Ops *)calloc(1, sizeof(Ops));
+  ops->open = do_open;
+  return ops;
+}
+)cpp"}});
+  CHECK(lines(found) == Lines{"make.cpp:5"});
+  REQUIRE(found.size() == 1);
+  CHECK(mentions(found[0], "never sets 'close'"));
+}
+
+TEST_CASE("callback-field: a caller may finish the object",
+          "[check][callback-field]") {
+  const auto found = callbackFields({{"ops.h", kOpsHeader},
+                                     {"use.cpp", kOpsUse},
+                                     {"make.cpp", R"cpp(#include "ops.h"
+#include <stdlib.h>
+Ops *make_and_leave_close() {
+  Ops *ops = (Ops *)malloc(sizeof(Ops));
+  ops->open = do_open;
+  return ops;
+}
+)cpp"},
+                                     {"finish.cpp", R"cpp(#include "ops.h"
+Ops *finish() {
+  Ops *ops = make_and_leave_close();
+  set_close(ops);
+  return ops;
+}
+)cpp"}});
+  CHECK(lines(found) == Lines{});
+}
+
+namespace {
+const std::string kTableHeader = R"cpp(#pragma once
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+typedef struct Ops { int id; void (*open)(int); void (*close)(int); } Ops;
+void f1(int);
+static inline Ops *incomplete(void) {
+  Ops *o = (Ops *)malloc(sizeof(Ops)); o->open = f1; return o; }
+void use(Ops *o);
+)cpp";
+const std::string kTableUse = R"cpp(#include "ops.h"
+void f1(int n) {}
+void use(Ops *o) { if (o->close) o->close(1); o->open(2); }
+)cpp";
+} // namespace
+
+TEST_CASE("callback-field: allocators that clear, or that may",
+          "[check][callback-field]") {
+  const auto found = callbackFields(
+      {{"ops.h", kTableHeader}, {"use.c", kTableUse}, {"a.c", R"cpp(#include "ops.h"
+#define __GFP_ZERO 0x100u
+#define GFP_KERNEL 0x1u
+void *kmalloc_noprof(size_t n, unsigned flags); int profiled(void);
+#define hook(call) ({ __typeof__(call) res; if (profiled()) res = call; else res = call; res; })
+#define kmalloc(...) hook(kmalloc_noprof(__VA_ARGS__))
+static inline void *kzalloc(size_t n, unsigned flags) { return kmalloc(n, flags | __GFP_ZERO); }
+static void *mixed(size_t n, int zero) { if (zero) return calloc(1, n); return malloc(n); }
+static void *cleared(size_t n) { void *p; if (!n) return malloc(1); p = malloc(n); memset(p, 0, n); return p; }
+static void *plain(size_t n) { return kmalloc(n, GFP_KERNEL); }
+Ops *by_kzalloc(void) { Ops *o = kzalloc(sizeof *o, GFP_KERNEL); o->open = f1; return o; }
+Ops *by_flag(void) { Ops *o = kmalloc(sizeof *o, GFP_KERNEL | __GFP_ZERO); o->open = f1; return o; }
+Ops *by_mixed(void) { Ops *o = mixed(sizeof *o, 1); o->open = f1; return o; }
+Ops *by_cleared(void) { Ops *o = cleared(sizeof *o); o->open = f1; return o; }
+Ops *by_kmalloc(void) { Ops *o = kmalloc(sizeof *o, GFP_KERNEL); o->open = f1; return o; }
+Ops *by_plain(void) { Ops *o = plain(sizeof *o); o->open = f1; return o; }
+Ops *rest(void) { Ops *o = malloc(sizeof *o); o->id = 1;
+  memset(&o->open, 0, sizeof *o - offsetof(Ops, open)); return o; }
+)cpp"}});
+  CHECK(lines(found) == Lines{"a.c:15", "a.c:16", "ops.h:8"});
+}
+
+TEST_CASE("callback-field: finished after a wrapper, a store or a copy",
+          "[check][callback-field]") {
+  const std::pair<std::string, std::string> after[] = {
+      {"a wrapper", "Ops *wrap(void) { Ops *o = incomplete(); if (!o) return "
+                    "0; return o; }\n"
+                    "void g(void) { Ops *o = wrap(); o->close = f1; }\n"},
+      {"a store", "struct Own { Ops *ops; };\n"
+                  "void init(struct Own *w) { w->ops = incomplete(); }\n"
+                  "void attach(struct Own *w) { w->ops->close = f1; }\n"},
+      {"a store and a call",
+       "struct Own { Ops *ops; };\n"
+       "static void finish(Ops *o) { o->close = f1; }\n"
+       "void init(struct Own *w) { w->ops = incomplete(); }\n"
+       "void attach(struct Own *w) { finish(w->ops); }\n"},
+      {"a copy", "extern const Ops standard;\n"
+                 "void g(void) { Ops *o = incomplete(); *o = standard; }\n"},
+      {"the library", "void ext_finish(Ops *);\n"
+                      "void g(void) { Ops *o = incomplete(); ext_finish(o); }\n"},
+      {"one TU of two", "void g(void) { Ops *o = incomplete(); o->close = f1; "
+                        "use(o); }\n"},
+  };
+  for (const auto &[how, code] : after) {
+    INFO(how);
+    CHECK(lines(callbackFields({{"ops.h", kTableHeader},
+                                {"use.c", kTableUse},
+                                {"a.c", "#include \"ops.h\"\n" + code}})) ==
+          Lines{});
+  }
+  // Without any of them, one finding for the header's function.
+  CHECK(lines(callbackFields({{"ops.h", kTableHeader},
+                              {"use.c", kTableUse},
+                              {"a.c", "#include \"ops.h\"\n"}})) ==
+        Lines{"ops.h:8"});
+}
+
+TEST_CASE("callback-field: methods, references, unions and guarded reads",
+          "[check][callback-field]") {
+  const auto found = callbackFields({{"a.cpp", R"cpp(
+#include <cstdlib>
+void f1(int); bool ok();
+struct Method { void (*go)(int); void init() { go = f1; } void other() {} };
+void run(Method *t) { t->go(1); }
+Method *by_method() { Method *t = new Method; t->init(); return t; }
+struct Ref { void (*a)(int); void (*b)(int); };
+void put(void (*&slot)(int)) { slot = f1; }
+void run(Ref *r) { r->a(1); r->b(1); }
+Ref *by_reference() { Ref *r = new Ref; auto &s = r->a; s = f1; put(r->b); return r; }
+union Either { void (*a)(int); void (*b)(int); };
+void run(Either *u) { u->a(1); u->b(1); }
+Either *one_of() { Either *u = new Either; u->a = f1; return u; }
+struct Flagged { bool has; void (*cb)(int); };
+void run(Flagged *f) { if (f->has) f->cb(1); }
+Flagged *without() { Flagged *f = new Flagged; f->has = false; return f; }
+struct Bad { void (*go)(int); void other() {} };
+void run(Bad *t) { t->go(1); }
+Bad *bad() { Bad *t = new Bad; t->other(); if (!ok()) { delete t; return nullptr; } return t; }
+)cpp"}});
+  CHECK(lines(found) == Lines{"a.cpp:19"});
+}
+
+TEST_CASE("callback-field: which factory a caller finishes",
+          "[check][callback-field]") {
+  const std::string start = R"cpp(
+#include <cstdio>
+#include <cstdlib>
+struct Ops { int id; void (*cb)(); };
+void f(); void fill(Ops *o) { o->cb = f; }
+void run(Ops *o) { o->cb(); }
+Ops *good() { Ops *o = new Ops; o->id = 1; return o; }
+)cpp";
+  const std::string bad =
+      "Ops *bad() { Ops *o = new Ops; printf(\"%d\", o->id); return o; }\n";
+  const auto find = [&](const std::string &code) {
+    return lines(callbackFields({{"a.cpp", start + code}}));
+  };
+  // Only the factory that is finished.
+  CHECK(find(bad + "void g() { good()->cb = f; }") == Lines{"a.cpp:8"});
+  CHECK(find(bad + "void g() { fill(good()); }") == Lines{"a.cpp:8"});
+  CHECK(find("extern const Ops standard;\n"
+             "void g() { Ops *o = good(); *o = standard; }") == Lines{});
+  CHECK(find("void g(bool b) { Ops *o = b ? good() : nullptr; if (o) o->cb = "
+             "f; }") == Lines{});
+  CHECK(find("void g(Ops *o) { if (!o) o = good(); o->cb = f; }") == Lines{});
+  CHECK(find("void g() { Ops *o = good(); Ops *p = o; p->cb = f; run(o); }") ==
+        Lines{});
+  CHECK(find("void init(Ops &); void g() { Ops *o = good(); init(*o); }") ==
+        Lines{});
+  CHECK(find("void (*finish)(Ops *) = fill; void g() { finish(good()); }") ==
+        Lines{});
+  CHECK(find("int finish(Ops *o) { fill(o); return 1; }\n"
+             "int at_start = finish(good());") == Lines{});
+  CHECK(find("struct Own { Ops *ops; }; void g(Own *w) { w->ops = good(); "
+             "Ops *o = w->ops; o->cb = f; }") == Lines{});
+  CHECK(find("Ops *wrap() { Ops *a = good(); Ops *b = a; return b; }\n"
+             "void g() { wrap()->cb = f; }") == Lines{});
+  CHECK(find("void g() { Ops *o = good(); (*o).cb = f; }") == Lines{});
+  CHECK(find("struct Init { Init(Ops *o) { o->cb = f; } };\n"
+             "void g() { Ops *o = good(); Init i(o); }") == Lines{});
+  CHECK(find("struct Init { Init(Ops *o) { o->cb = f; } };\n"
+             "void g() { Init i(good()); }") == Lines{});
+  CHECK(find("void init(Ops &); void g() { init(*good()); }") == Lines{});
+  CHECK(find("struct Base { virtual void init(Ops *) {} };\n"
+             "void g(Base &b) { b.init(good()); }") == Lines{});
+  CHECK(find("struct Init { void go(Ops *o) { o->cb = f; } };\n"
+             "void g(Init *i) { (*i).go(good()); }") == Lines{});
+  CHECK(find("struct Own { Ops *ops; }; void (*finish)(Ops *) = fill;\n"
+             "void g(Own &w) { w.ops = good(); finish(w.ops); }") == Lines{});
+  CHECK(find("void init(Ops **); void g() { Ops *o = good(); init(&o); }") ==
+        Lines{});
+  CHECK(find("void g() { Ops *o = good(); o[0].cb = f; }") == Lines{});
+  // Another object of the type.
+  CHECK(find("void g() { fill(new Ops); (new Ops)->cb = f; }") ==
+        Lines{"a.cpp:7"});
+  CHECK(find("void g(const Ops &); void h() { g(*good()); }") ==
+        Lines{"a.cpp:7"});
+  // Reached through a pointer or a virtual function: any.
+  CHECK(find("Ops *(*make)() = good;\n"
+             "void g() { Ops *o = make(); o->cb = f; }") == Lines{});
+  CHECK(find("struct Base { virtual Ops *make() = 0; };\n"
+             "struct Mine : Base { Ops *make() override { Ops *o = new Ops; "
+             "o->id = 1; return o; } };\n"
+             "void g(Base &b) { Ops *o = b.make(); fill(o); good()->cb = f; "
+             "}") == Lines{});
+  CHECK(find("bool h() { Ops *o = new Ops; o->id = 2; return o; }\n"
+             "void g() { fill(good()); }") == Lines{});
+}
+
+TEST_CASE("callback-field: what is no read, and what allocates",
+          "[check][callback-field]") {
+  const std::string start = R"cpp(
+#include <cstdlib>
+struct Ops { int id; void (*cb)(); };
+void f(); void fill(Ops *o) { o->cb = f; } void noop(Ops *o) { o->id = 2; }
+Ops *make() { Ops *o = new Ops; o->id = 1; return o; }
+)cpp";
+  const auto find = [&](const std::string &code) {
+    return lines(callbackFields({{"a.cpp", start + code}}));
+  };
+  CHECK(find("") == Lines{});
+  CHECK(find("auto slot = &make()->cb;") == Lines{});
+  CHECK(find("void g(Ops *o) { (void)o->cb; const auto &r = o->cb; }") ==
+        Lines{});
+  CHECK(find("void g(Ops *o) { o->cb(); } void h() { fill(make()); }\n"
+             "Ops *braced() { Ops *o{new Ops}; Ops *p = o; p->id = 1; "
+             "return o; }") == Lines{"a.cpp:7"});
+  CHECK(find("struct Self { void (*cb)(Self *); int n; }; struct Own { Self *s; "
+             "};\nvoid g(Own &w) { w.s->cb(w.s); }\n"
+             "Self *self() { Self *s = new Self; s->n = 1; return s; }") ==
+        Lines{"a.cpp:8"});
+  CHECK(find("void g(Ops *(&all)[2]) { for (Ops *o : all) o->cb(); }") ==
+        Lines{"a.cpp:5"});
+  CHECK(find("void g(Ops *o) { o->cb(); } void h() { fill(make()); }\n"
+             "void d() { Ops *o = new Ops; o->id = 1; return (void)o; }") ==
+        Lines{});
+  // Read before the other member is.
+  CHECK(find("void g(Ops *o) { if (!o->cb || !o->id) return; o->cb(); }") ==
+        Lines{"a.cpp:5"});
+  CHECK(find("void g(Ops *o) { if (!o->id || !o->cb) return; o->cb(); }") ==
+        Lines{});
+  const std::string use = "void g(Ops *o) { o->cb(); }\n";
+  CHECK(find(use + "void h() { fill(make()); }\n"
+                   "struct A { virtual void *get() { return malloc(16); } };\n"
+                   "struct B : A { void *get() override { return calloc(1, 16); "
+                   "} };\n"
+                   "Ops *from(A &a) { Ops *o = (Ops *)a.get(); o->id = 1; "
+                   "return o; }") == Lines{});
+  const std::string pick = "void h() { fill(make()); }\n"
+                           "template <bool B> Ops *pick() { Ops *o = new Ops; "
+                           "if constexpr (B) fill(o); else noop(o); return o; }\n";
+  CHECK(find(use + pick + "Ops *a = pick<true>(); Ops *b = pick<false>();") ==
+        Lines{"a.cpp:8"});
+  CHECK(find(use + pick + "Ops *b = pick<false>(); Ops *a = pick<true>();") ==
+        Lines{"a.cpp:8"});
+}
+
+TEST_CASE("callback-field: templates, initializers and allocation flags",
+          "[check][callback-field]") {
+  const std::string make = R"cpp(
+#include <cstdlib>
+struct Ops { int id; void (*cb)() = nullptr; };
+void f();
+template <bool Set> Ops *make() {
+  Ops *o = (Ops *)malloc(sizeof(Ops)); if constexpr (Set) o->cb = f; o->id = 1; return o; }
+)cpp";
+  const std::string read = "auto read = make<false>()->cb;\n";
+  CHECK(lines(callbackFields({{"a.cpp", make + read + "Ops *t = make<true>();"}})) ==
+        Lines{"a.cpp:6"});
+  CHECK(lines(callbackFields({{"a.cpp", make + "Ops *t = make<true>();" + read}})) ==
+        Lines{"a.cpp:6"});
+  const auto found = callbackFields({{"k.c", R"cpp(
+#define GFP_KERNEL 1u
+#define __GFP_ZERO 2u
+void *kmalloc(unsigned long, unsigned); void *kmalloc_node(unsigned long, unsigned, int);
+struct ops { int id; void (*cb)(void); };
+void run(struct ops *o) { o->cb(); }
+struct ops *by_const(void) { const unsigned flags = GFP_KERNEL | __GFP_ZERO;
+  struct ops *o = kmalloc(sizeof *o, flags); o->id = 1; return o; }
+struct ops *by_macro(void) { struct ops *o = ({ void *p = kmalloc(sizeof *o, GFP_KERNEL);
+  __builtin_memset(p, 0, sizeof *o); p; }); o->id = 1; return o; }
+struct ops *by_node(int node) {
+  struct ops *o = kmalloc_node(sizeof *o, GFP_KERNEL, node); o->id = 1; return o; }
+struct ops *by_variable(int z) { unsigned flags = GFP_KERNEL; if (z) flags |= __GFP_ZERO;
+  struct ops *o = kmalloc(sizeof *o, flags); o->id = 1; return o; }
+)cpp"}});
+  CHECK(lines(found) == Lines{"k.c:12"});
+}
+
+TEST_CASE("callback-field: two C files with a struct of one name",
+          "[check][callback-field]") {
+  const auto found = callbackFields({{"a.c", R"cpp(#include <stdlib.h>
+struct ctx { int n; void (*cb)(int); };
+struct ctx *ctx_new(void) { struct ctx *c = malloc(sizeof *c); c->n = 1; return c; }
+)cpp"},
+                                     {"b.c", R"cpp(
+struct ctx { void (*cb)(int); };
+void run(struct ctx *c) { c->cb(1); }
+)cpp"}});
+  CHECK(lines(found) == Lines{});
+}
+
+TEST_CASE("callback-field: a header's function counts once",
+          "[check][callback-field]") {
+  const std::string header = R"cpp(#pragma once
+struct Ops { void (*open)(int); };
+void f1(int);
+inline Ops *good() { Ops *o = new Ops; o->open = f1; return o; }
+)cpp";
+  const auto found = callbackFields(
+      {{"ops.h", header},
+       {"a.cpp", "#include \"ops.h\"\nOps *bad() { Ops *o = new Ops; return o; "
+                 "}\nOps *a() { return good(); }\n"},
+       {"b.cpp", "#include \"ops.h\"\nvoid run(Ops *o) { o->open(1); }\nOps "
+                 "*b() { return good(); }\n"}});
+  REQUIRE(lines(found) == Lines{"a.cpp:2"});
+  CHECK(mentions(found[0], "1 of the 2 functions"));
+}
+
+TEST_CASE("callback-field: new without a constructor leaves the memory",
+          "[check][callback-field]") {
+  const auto found = callbackFields({{"ops.h", kOpsHeader},
+                                     {"use.cpp", kOpsUse},
+                                     {"make.cpp", R"cpp(#include "ops.h"
+Ops *plain() { Ops *ops = new Ops; ops->open = do_open; return ops; }
+Ops *value() { Ops *ops = new Ops(); ops->open = do_open; return ops; }
+Ops *braces() { Ops *ops = new Ops{}; ops->open = do_open; return ops; }
+struct Built { Built(); void (*run)(int); };
+void go(Built *b) { b->run(1); }
+Built *built() { Built *b = new Built; return b; }
+)cpp"}});
+  CHECK(lines(found) == Lines{"make.cpp:2"});
+}
+
+TEST_CASE("callback-field: an object finished where it is kept",
+          "[check][callback-field]") {
+  const auto found = callbackFields({{"ops.h", kOpsHeader},
+                                     {"use.cpp", kOpsUse},
+                                     {"make.cpp", R"cpp(#include "ops.h"
+#include <stdlib.h>
+#define MAKE(name) Ops *name() { \
+    Ops *ops = (Ops *)malloc(sizeof(Ops)); ops->open = do_open; return ops; }
+MAKE(kept)
+MAKE(handed)
+MAKE(either)
+Ops *by_address() {
+  Ops *ops = (Ops *)malloc(sizeof(Ops));
+  ops->open = do_open;
+  void (**slot)(int) = &ops->close;
+  *slot = do_close;
+  return ops;
+}
+struct Owner { Ops *ops; };
+void own(Owner &o) { o.ops = kept(); o.ops->close = do_close; }
+void own2(Owner &o) { o.ops = handed(); set_close(o.ops); }
+void own3(bool c) { Ops *ops; if (c) ops = either(); else ops = 0;
+                    if (!c) ops = by_address(); ops->close = do_close; }
+)cpp"}});
+  CHECK(lines(found) == Lines{});
+}
