@@ -50,7 +50,9 @@ less those tested for before: after `if (!p) return ERR_PTR(-ENOMEM);`,
 `return p` is not null.
 
 A call through a member that holds a function can return what any function
-stored to that member returns.
+stored to that member returns. Either side may then be the one that is
+wrong. The finding is at the side with fewer functions: at one driver's
+`return ERR_PTR(...)` when every caller of the member tests for null.
 
 A function of a header that is a single `return NULL;` or
 `return ERR_PTR(...);` stands for a feature that is not compiled in, and

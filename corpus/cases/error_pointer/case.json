@@ -28,7 +28,7 @@
       "user\\.c:4:23: \\[error-pointer-mismatch\\] .* bind_crtc tests the result of crtc_create only for an error pointer, but it can be a null pointer \\(crtc_create, .*provider\\.c:11:5\\)",
       "user\\.c:11:23: \\[error-pointer-mismatch\\] .* open_crtc tests the result of crtc_open only for a null pointer, but it can be an error pointer \\(crtc_open, .*provider\\.c:20:5\\)",
       "user\\.c:18:23: \\[error-pointer-mismatch\\] .* map_region only for a null pointer, but it can be an error pointer \\(mmap\\)",
-      "user\\.c:25:21: \\[error-pointer-mismatch\\] .* port_caps tests .* \\(port_select, .*provider\\.c:34:5\\), which is then dereferenced at .*provider\\.c:30:51"
+      "provider\\.c:34:5: \\[error-pointer-mismatch\\] .* port_select returns an error pointer, but port_caps, which calls it through 'select', tests .* at .*user\\.c:25:21 and then dereferences it at .*provider\\.c:30:51"
      ],
      "absent": [
       "_fixed"

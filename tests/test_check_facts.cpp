@@ -1360,5 +1360,35 @@ int i() {
 int j() { int *p = stub(); if (p == MAP_FAILED) return 0; return *p; }
 )cpp"},
        {"stub.h", "inline int *stub() { return nullptr; }\n"}});
-  CHECK(lines(found) == Lines{"a.cpp:11", "a.cpp:8"});
+  CHECK(lines(found) == Lines{"a.cpp:11", "a.cpp:5"});
+}
+
+TEST_CASE("error-pointer: a table's functions or its callers, whichever are "
+          "fewer",
+          "[check][error-pointer]") {
+  const auto found = errorPointers({{"ops.h", R"cpp(#pragma once
+struct Ops { int *(*open)(int); int *(*map)(int); };
+inline int *fail() { return (int *)(void *)-1; }
+extern int one;
+)cpp"},
+                                    {"ops.cpp", R"cpp(#include "ops.h"
+int one;
+static int *open_a(int n) { if (n) return nullptr; return &one; }
+static int *open_b(int n) { if (n) return (int *)-1; return &one; }
+static int *map_a(int n) { if (n) return (int *)-1; return &one; }
+static int *map_b(int n) { if (n) return (int *)-1; return &one; }
+extern const Ops a = {open_a, map_a};
+extern const Ops b = {open_b, map_b};
+)cpp"},
+                                    {"use.cpp", R"cpp(#include "ops.h"
+static int *open(const Ops &o) { return o.open(1); }
+int f(const Ops &o) { int *p = o.open(1); if (!p) return 0; return *p; }
+int g(const Ops &o) { int *p = open(o); if (!p) return 0; return *p; }
+int h(const Ops &o) { int *p = o.map(1); if (!p) return 0; return *p; }
+)cpp"}});
+  CHECK(lines(found) == Lines{"ops.cpp:4", "use.cpp:5"});
+  REQUIRE(found.size() == 2);
+  CHECK(mentions(found[0], "open_b returns an error pointer, but f, which "
+                           "calls it through 'open'"));
+  CHECK(mentions(found[0], "2 calls through that member do so"));
 }

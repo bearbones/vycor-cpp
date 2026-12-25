@@ -42,10 +42,10 @@ enum Failure : uint32_t { kNone = 0, kNull = 1, kError = 2, kBoth = 3 };
 // Records of one TU's facts. A <source> is a function, or a member that
 // holds one: str key, num isField.
 //
-//   Returns   str fn, num failure, str fnName, str site
+//   Returns   str fn, num failure, str fnName, str site, str scope
 //   ReturnsOf str fn, <source>, num failures
 //               the failures of the source that are returned as they are
-//   Binds     str field, str fn
+//   Binds     str field, str fn, str fieldName
 //   Uses      <source>, num tested, num reaching, str sourceName,
 //             str scope, str callerName, str site, str useSite,
 //             str callee, num param
@@ -747,6 +747,7 @@ private:
       out_.num(failure);
       out_.str(fn_->getQualifiedNameAsString());
       out_.str(names_.at(at));
+      out_.str(reportScope(fn_));
     } else if (value.kind == Value::Call && failures != 0) {
       out_.num(kReturnsOf);
       out_.str(names_.key(fn_));
@@ -787,6 +788,7 @@ private:
     out_.num(kBinds);
     out_.str(names_.key(field));
     out_.str(names_.key(fn));
+    out_.str(field->getName());
   }
 
   void bindings(const clang::InitListExpr *list) {
@@ -829,6 +831,8 @@ private:
 struct Witness {
   llvm::StringRef fnName;
   llvm::StringRef site;
+  llvm::StringRef scope;
+  llvm::StringRef through; // the member it was called through last
 };
 
 struct Contract {
@@ -849,6 +853,7 @@ struct Use {
 struct Edge {
   llvm::StringRef from; // the function returned from, or that binds
   std::string to;       // gains its failures
+  llvm::StringRef through; // the member, when one binds the function
   uint32_t failures;
 };
 
@@ -861,7 +866,7 @@ class Analysis {
 public:
   explicit Analysis(const FactCheckInput &input) {
     for (const char *key : kFailsWithMinusOne)
-      contracts_[key].error = Witness{llvm::StringRef(key).substr(5), ""};
+      contracts_[key].error = Witness{llvm::StringRef(key).substr(5), "", "", ""};
     for (const KnownRead &known : kKnownReads)
       reads_[parameter(known.key, known.param)] = {kBoth, ""};
     for (const CheckFacts *facts : input.tus)
@@ -873,6 +878,8 @@ public:
     llvm::StringSet<> seen; // one finding for a result
     for (const Use &use : uses_)
       judge(use, seen, diagnostics);
+    for (const auto &[at, callers] : throughMembers_)
+      judgeMember(at.first, at.second, callers, diagnostics);
   }
 
 private:
@@ -892,7 +899,10 @@ private:
       case kReturns: {
         const llvm::StringRef fn = in.str();
         const uint32_t failure = in.u32();
-        const Witness witness{in.str(), in.str()};
+        Witness witness;
+        witness.fnName = in.str();
+        witness.site = in.str();
+        witness.scope = in.str();
         if (!in.ok())
           return;
         auto &held = contracts_[fn].of(failure);
@@ -907,15 +917,17 @@ private:
         const uint32_t failures = in.u32();
         if (!in.ok())
           return;
-        edges_.push_back({source, fn.str(), failures});
+        edges_.push_back({source, fn.str(), "", failures});
         break;
       }
       case kBinds: {
         const llvm::StringRef field = in.str();
         const llvm::StringRef fn = in.str();
+        const llvm::StringRef name = in.str();
         if (!in.ok())
           return;
-        edges_.push_back({fn, field.str(), kBoth});
+        edges_.push_back({fn, field.str(), field, kBoth});
+        fieldNames_.try_emplace(field, name);
         break;
       }
       case kUses: {
@@ -983,6 +995,8 @@ private:
           auto &held = contracts_[edge.to].of(failure);
           if (!held) {
             held = from.of(failure);
+            if (!edge.through.empty())
+              held->through = edge.through;
             changed = true;
           }
         }
@@ -1008,6 +1022,86 @@ private:
     }
   }
 
+  struct Caller {
+    const Use *use;
+    Witness witness;
+    llvm::StringRef readAt;
+  };
+
+  static void report(const Caller &caller, uint32_t failure,
+                     std::vector<Diagnostic> &diagnostics) {
+    const Use &use = *caller.use;
+    const Witness &witness = caller.witness;
+    Diagnostic diag;
+    diag.callLocation = use.site.str();
+    diag.message =
+        "A failure is not recognized: " + use.callerName.str() +
+        " tests the result of " + use.sourceName.str() + " only for " +
+        other(failure) + ", but it can be " + pointer(failure) + " (" +
+        witness.fnName.str() +
+        (witness.site.empty() ? std::string() : ", " + witness.site.str()) +
+        "), which is then dereferenced at " + caller.readAt.str() + ".";
+    diag.entities = {use.sourceName.str(), witness.fnName.str(),
+                     failure == kNull ? "null" : "error"};
+    diag.scope = use.scope.str();
+    diagnostics.push_back(std::move(diag));
+  }
+
+  static std::string pointer(uint32_t failure) {
+    return failure == kNull ? "a null pointer" : "an error pointer";
+  }
+  static std::string other(uint32_t failure) {
+    return pointer(failure == kNull ? kError : kNull);
+  }
+
+  // Callers that reach functions through a member do not know which one they
+  // get, so either side can be the one that is wrong. The side with fewer
+  // functions is reported.
+  void judgeMember(llvm::StringRef field, uint32_t failure,
+                   const std::vector<Caller> &callers,
+                   std::vector<Diagnostic> &diagnostics) {
+    std::map<llvm::StringRef, Witness> failing; // by where they return it
+    bool placed = true;
+    for (const Edge &edge : edges_) {
+      if (edge.through != field)
+        continue;
+      auto it = contracts_.find(edge.from);
+      if (it == contracts_.end() || !it->second.of(failure))
+        continue;
+      const Witness &witness = *it->second.of(failure);
+      placed = placed && !witness.site.empty();
+      failing.emplace(witness.site, witness);
+    }
+    if (!placed || failing.size() > callers.size()) {
+      for (const Caller &caller : callers)
+        report(caller, failure, diagnostics);
+      return;
+    }
+    const Caller &first = *std::min_element(
+        callers.begin(), callers.end(), [](const Caller &a, const Caller &b) {
+          return a.use->site < b.use->site;
+        });
+    const std::string name = fieldNames_.lookup(field).str();
+    for (const auto &[site, witness] : failing) {
+      Diagnostic diag;
+      diag.callLocation = site.str();
+      diag.message = "A failure is not recognized: " + witness.fnName.str() +
+                     " returns " + pointer(failure) + ", but " +
+                     first.use->callerName.str() + ", which calls it through '" +
+                     name + "', tests the result only for " + other(failure) +
+                     " at " + first.use->site.str() +
+                     " and then dereferences it at " + first.readAt.str();
+      if (callers.size() > 1)
+        diag.message += ". " + std::to_string(callers.size()) +
+                        " calls through that member do so";
+      diag.message += ".";
+      diag.entities = {name, witness.fnName.str(),
+                       failure == kNull ? "null" : "error"};
+      diag.scope = witness.scope.str();
+      diagnostics.push_back(std::move(diag));
+    }
+  }
+
   void judge(const Use &use, llvm::StringSet<> &seen,
              std::vector<Diagnostic> &diagnostics) {
     uint32_t reaching = use.reaching;
@@ -1028,24 +1122,11 @@ private:
       if (!(reaching & failure) || !witness ||
           !seen.insert((use.callerName + "|" + use.site).str()).second)
         continue;
-      Diagnostic diag;
-      diag.callLocation = use.site.str();
-      const std::string got =
-          failure == kNull ? "a null pointer" : "an error pointer";
-      const std::string looked =
-          failure == kNull ? "an error pointer" : "a null pointer";
-      diag.message = "A failure is not recognized: " + use.callerName.str() +
-                     " tests the result of " + use.sourceName.str() +
-                     " only for " + looked + ", but it can be " + got + " (" +
-                     witness->fnName.str() +
-                     (witness->site.empty()
-                          ? std::string()
-                          : ", " + witness->site.str()) +
-                     "), which is then dereferenced at " + site.str() + ".";
-      diag.entities = {use.sourceName.str(), witness->fnName.str(),
-                       failure == kNull ? "null" : "error"};
-      diag.scope = use.scope.str();
-      diagnostics.push_back(std::move(diag));
+      const Caller caller{&use, *witness, site};
+      if (witness->through.empty())
+        report(caller, failure, diagnostics);
+      else
+        throughMembers_[{witness->through, failure}].push_back(caller);
     }
   }
 
@@ -1054,6 +1135,10 @@ private:
   llvm::StringMap<ReadFact> reads_;
   std::vector<PassEdge> passes_;
   std::vector<Use> uses_;
+  llvm::StringMap<llvm::StringRef> fieldNames_;
+  // The callers that miss a failure which reached them through a member.
+  std::map<std::pair<llvm::StringRef, uint32_t>, std::vector<Caller>>
+      throughMembers_;
 };
 
 } // namespace
