@@ -311,6 +311,15 @@ Enabling one turns the `--checkpoint` journal off. Tests:
   together. A parameter cast to several types, or to one another parameter
   decides, has no contract. Types that share an address or a first member
   agree. Reference: `docs/checks/void-context-type-mismatch.md`.
+- `error-pointer-mismatch` (`check/ErrorPointer.cpp`): a function's returns
+  yield null, an error pointer (`ERR_PTR`, `(void *)-1`), or another
+  call's result less the failures tested for before the return; a member
+  that holds functions yields what any of them does. A caller that tests a
+  result for one kind and lets the other reach a dereference (its own, a
+  callee's, or one of the member it keeps the result in) is reported.
+  Collection walks each body in execution order and forgets values that
+  differ between branches. Reference:
+  `docs/checks/error-pointer-mismatch.md`.
 
 ### `morph` — AST-Based Transformations
 

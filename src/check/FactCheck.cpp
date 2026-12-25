@@ -18,6 +18,7 @@
 #include "vycor/check/GlobalIndex.h"
 #include "vycor/check/Indexer.h"
 #include "vycor/check/InferredFormat.h"
+#include "vycor/check/ErrorPointer.h"
 #include "vycor/check/VoidContext.h"
 
 #include "clang/AST/ASTContext.h"
@@ -155,6 +156,8 @@ const std::vector<FactCheck> &factChecks() {
        analyzeInferredFormats},
       {"void-context-type-mismatch", collectVoidContextFacts,
        analyzeVoidContexts},
+      {"error-pointer-mismatch", collectErrorPointerFacts,
+       analyzeErrorPointers},
   };
   return checks;
 }

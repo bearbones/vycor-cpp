@@ -78,6 +78,7 @@ initial seeding and may evolve. Organizations can define their own groups
 | [lock-order-inversion](lock-order-inversion.md) | off | warning | compute-heavy | Locks acquired in opposite orders on different paths, across TUs (a potential deadlock) |
 | [inferred-format-string](inferred-format-string.md) | off | warning (no known caller: note) | — | Non-literal text passed as the format of a printf-style wrapper that has no format attribute, inferred across TUs |
 | [void-context-type-mismatch](void-context-type-mismatch.md) | off | warning | — | An object passed through a `void *` to a function in any TU that casts it to an unrelated type |
+| [error-pointer-mismatch](error-pointer-mismatch.md) | off | warning | — | A result tested only for null that can be an error pointer (`ERR_PTR`, `MAP_FAILED`), or the reverse, and is then dereferenced |
 
 Severity is the SARIF `level` and what `--fail-on` compares against:
 `error` for ill-formed programs (IFNDR, ODR), `warning` for proven
