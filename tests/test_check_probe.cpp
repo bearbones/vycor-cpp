@@ -752,4 +752,12 @@ TEST_CASE("ProbeEvaluator clears a TU only when nothing could be reported",
         {"Lib::scale", {"Lib::V", "int"}, {"Lib::V", "double"}});
     CHECK_FALSE(quiet.needsAnalysis(withFiles(probe, {"/p/core.hpp"})));
   }
+  SECTION("with no check of the analyzer's own, no TU is analyzed") {
+    AnalysisOptions off;
+    off.enableAdlDiag = false;
+    off.enableCtadDiag = false;
+    off.enableSpecializationDiag = false;
+    const ProbeEvaluator quiet(index, off);
+    CHECK_FALSE(quiet.needsAnalysis(TuProbe())); // several commands, say
+  }
 }

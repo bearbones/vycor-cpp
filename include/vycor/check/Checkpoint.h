@@ -103,6 +103,10 @@ struct CheckIndexPayload {
   // plus flat id sightings. Left out of the handoff file like
   // noexceptFacts.
   IsaLeakPayload isaLeak;
+  // The enabled fact checks' facts (check/FactCheck.h), one opaque byte
+  // string per check and TU. Left out of the handoff file like
+  // noexceptFacts.
+  std::vector<CheckFacts> checkFacts;
   std::vector<SpecializationEntry> specializations;
   std::vector<DefaultArgEntry> defaultArgs;
   std::vector<StaticInitEntry> staticInits;

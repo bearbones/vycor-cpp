@@ -1,0 +1,171 @@
+// Copyright (c) 2026 The vycor-cpp Authors
+// Original author: Alex Mason
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "vycor/check/FactAst.h"
+
+#include "vycor/check/Indexer.h"
+
+#include "clang/AST/RecursiveASTVisitor.h"
+#include "clang/Index/USRGeneration.h"
+
+#include "llvm/ADT/SmallString.h"
+
+namespace vycor {
+
+llvm::StringRef FactNames::key(const clang::Decl *decl) {
+  if (!decl)
+    return {};
+  decl = decl->getCanonicalDecl();
+  auto [it, added] = keys_.try_emplace(decl);
+  if (!added)
+    return it->second;
+  llvm::SmallString<128> usr;
+  if (clang::index::generateUSRForDecl(decl, usr) || usr.empty())
+    return it->second;
+  std::string text(usr);
+  const auto *named = llvm::dyn_cast<clang::NamedDecl>(decl);
+  if (named && !named->isExternallyVisible()) {
+    const clang::FileID file =
+        sm_.getFileID(sm_.getExpansionLoc(decl->getLocation()));
+    if (auto entry = sm_.getFileEntryRefForID(file))
+      text += "@" + absoluteFileName(sm_, entry->getName());
+  }
+  it->second = llvm::StringRef(text).copy(text_);
+  return it->second;
+}
+
+std::string FactNames::at(clang::SourceLocation loc) const {
+  const clang::SourceLocation expansion = sm_.getExpansionLoc(loc);
+  auto entry = sm_.getFileEntryRefForID(sm_.getFileID(expansion));
+  if (!entry)
+    return "<unknown>:0:0";
+  return absoluteFileName(sm_, entry->getName()) + ":" +
+         std::to_string(sm_.getExpansionLineNumber(expansion)) + ":" +
+         std::to_string(sm_.getExpansionColumnNumber(expansion));
+}
+
+namespace {
+
+class BodyFinder : public clang::RecursiveASTVisitor<BodyFinder> {
+public:
+  BodyFinder(const clang::SourceManager &sm,
+             llvm::function_ref<void(const clang::FunctionDecl *)> fn)
+      : sm_(sm), fn_(fn) {}
+  bool shouldVisitTemplateInstantiations() const { return true; }
+
+  // A subtree of a system header holds no body of the program's own,
+  // except the instantiations of a template declared there, which are not
+  // the program's code either.
+  bool TraverseDecl(clang::Decl *decl) {
+    if (decl && !llvm::isa<clang::TranslationUnitDecl>(decl) &&
+        !llvm::isa<clang::NamespaceDecl, clang::LinkageSpecDecl>(decl) &&
+        decl->getLocation().isValid() &&
+        sm_.isInSystemHeader(sm_.getExpansionLoc(decl->getLocation())))
+      return true;
+    return clang::RecursiveASTVisitor<BodyFinder>::TraverseDecl(decl);
+  }
+
+  bool VisitFunctionDecl(clang::FunctionDecl *decl) {
+    if (decl->doesThisDeclarationHaveABody() && !decl->isDependentContext())
+      fn_(decl);
+    return true;
+  }
+  bool VisitLambdaExpr(clang::LambdaExpr *lambda) {
+    const clang::CXXMethodDecl *op = lambda->getCallOperator();
+    if (op && op->hasBody() && !op->isDependentContext())
+      fn_(op);
+    return true;
+  }
+
+private:
+  const clang::SourceManager &sm_;
+  llvm::function_ref<void(const clang::FunctionDecl *)> fn_;
+};
+
+} // namespace
+
+void forEachFunctionBody(
+    clang::ASTContext &context,
+    llvm::function_ref<void(const clang::FunctionDecl *)> fn) {
+  BodyFinder(context.getSourceManager(), fn)
+      .TraverseDecl(context.getTranslationUnitDecl());
+}
+
+void forEachStmt(const clang::Stmt *root,
+                 llvm::function_ref<void(const clang::Stmt *)> fn) {
+  if (!root)
+    return;
+  // An explicit stack: generated code nests deeper than a thread's stack.
+  llvm::SmallVector<const clang::Stmt *, 32> stack{root};
+  llvm::SmallVector<const clang::Stmt *, 16> children;
+  while (!stack.empty()) {
+    const clang::Stmt *stmt = stack.pop_back_val();
+    if (llvm::isa<clang::UnaryExprOrTypeTraitExpr, clang::CXXNoexceptExpr>(
+            stmt))
+      continue;
+    fn(stmt);
+    children.clear();
+    if (const auto *lambda = llvm::dyn_cast<clang::LambdaExpr>(stmt)) {
+      for (const clang::Expr *init : lambda->capture_inits())
+        if (init)
+          children.push_back(init);
+    } else {
+      for (const clang::Stmt *child : stmt->children())
+        if (child)
+          children.push_back(child);
+    }
+    stack.append(children.rbegin(), children.rend());
+  }
+}
+
+void forEachStmt(const clang::FunctionDecl *function,
+                 llvm::function_ref<void(const clang::Stmt *)> fn) {
+  if (const auto *ctor = llvm::dyn_cast<clang::CXXConstructorDecl>(function))
+    for (const clang::CXXCtorInitializer *init : ctor->inits())
+      forEachStmt(init->getInit(), fn);
+  forEachStmt(function->getBody(), fn);
+}
+
+const clang::FunctionDecl *calleeOf(const clang::CallExpr *call) {
+  if (const clang::FunctionDecl *callee = call->getDirectCallee())
+    return callee;
+  const clang::Expr *expr = call->getCallee()->IgnoreParenImpCasts();
+  while (const auto *op = llvm::dyn_cast<clang::BinaryOperator>(expr)) {
+    if (op->getOpcode() != clang::BO_Comma)
+      return nullptr;
+    expr = op->getRHS()->IgnoreParenImpCasts();
+  }
+  const auto *ref = llvm::dyn_cast<clang::DeclRefExpr>(expr);
+  return ref ? llvm::dyn_cast<clang::FunctionDecl>(ref->getDecl()) : nullptr;
+}
+
+const clang::Expr *stripCasts(const clang::Expr *expr) {
+  while (expr) {
+    const clang::Expr *next = expr->IgnoreParenCasts();
+    if (const auto *full = llvm::dyn_cast<clang::FullExpr>(next))
+      next = full->getSubExpr();
+    else if (const auto *temp =
+                 llvm::dyn_cast<clang::MaterializeTemporaryExpr>(next))
+      next = temp->getSubExpr();
+    else if (const auto *arg = llvm::dyn_cast<clang::CXXDefaultArgExpr>(next))
+      next = arg->getExpr();
+    if (next == expr)
+      return expr;
+    expr = next;
+  }
+  return expr;
+}
+
+} // namespace vycor

@@ -104,6 +104,7 @@ add_executable(vycor_tests
   test_check_odr.cpp
   test_check_abi.cpp
   test_check_isa_leak.cpp
+  test_check_facts.cpp
   test_check_noexcept_candidate.cpp
   test_check_exception_boundary.cpp
   test_check_specialization.cpp

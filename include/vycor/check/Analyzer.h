@@ -113,6 +113,8 @@ struct AnalysisOptions {
   // (IsaLeakFacet bits). Index-only, so the facets apply in the parent.
   bool enableIsaLeakDiag = false;
   unsigned isaLeakFacets = kIsaLeakDefaultFacets;
+  // The enabled fact checks (check/FactCheck.h), by name.
+  std::vector<std::string> factChecks;
 
   // Possible application callback invocation with a live nonrecursive mutex.
   bool enableCallbackUnderLockDiag = false;

@@ -221,6 +221,7 @@ void GlobalIndex::absorb(const GlobalIndex &shard) {
   shard.forEachExceptionSpec(
       [this](const ExceptionSpecEntry &e) { addExceptionSpec(e); });
   isaLeak_.absorb(shard.isaLeak_);
+  checkFacts_.absorb(shard.checkFacts_);
   types_.absorb(shard.types_);
 }
 

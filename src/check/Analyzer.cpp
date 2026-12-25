@@ -16,6 +16,7 @@
 #include "vycor/check/Analyzer.h"
 #include "vycor/check/CallbackUnderLock.h"
 #include "vycor/check/Checkpoint.h"
+#include "vycor/check/FactCheck.h"
 #include "vycor/check/Indexer.h"
 #include "vycor/check/Report.h"
 #include "vycor/check/TypeNormalize.h"
@@ -1477,6 +1478,7 @@ runAnalysis(const clang::tooling::CompilationDatabase &compDb,
         opts.enableStaticInitOrderDiag || opts.enableExceptionEscapeDiag,
         opts.enableAbiLayoutDiag, opts.collectNoexceptFacts(),
         opts.enableIsaLeakDiag);
+    factory->setFactChecks(opts.factChecks);
     if (!everyTuNeedsItsAst)
       factory->setAfterIndexing(probeCollector(opts, probe));
     return factory;
@@ -1502,14 +1504,16 @@ runAnalysis(const clang::tooling::CompilationDatabase &compDb,
   const bool journalUnusable = opts.enableCallbackUnderLockDiag ||
                                opts.enableAbiLayoutDiag ||
                                opts.enableIsaLeakDiag ||
-                               opts.collectNoexceptFacts();
+                               opts.collectNoexceptFacts() ||
+                               !opts.factChecks.empty();
   if (!opts.checkpointPath.empty() && journalUnusable) {
     // Say so: the flag is usually there for crash resume, and none of it
     // happens on this run.
     llvm::errs() << "check: --checkpoint is not used on this run: an enabled "
                     "check (abi-layout-divergence, callback-under-lock, "
-                    "isa-leak, noexcept-candidate, or "
-                    "exception-boundary-escape) reads facts the "
+                    "isa-leak, noexcept-candidate, "
+                    "exception-boundary-escape, or a fact check: see "
+                    "docs/check-usage.md) reads facts the "
                     "journal cannot "
                     "revalidate, so no TU is journaled or replayed\n";
   } else if (!opts.checkpointPath.empty()) {
@@ -1713,6 +1717,13 @@ runAnalysis(const clang::tooling::CompilationDatabase &compDb,
     analyzeAbiLayoutDivergence(index, diagnostics);
   if (opts.enableIsaLeakDiag)
     analyzeIsaLeaks(index, opts.isaLeakFacets, diagnostics);
+  if (!opts.factChecks.empty())
+    analyzeFactChecks(index.checkFacts(), opts.factChecks,
+                      std::all_of(outcomes.begin(), outcomes.end(),
+                                  [](const TuOutcome &outcome) {
+                                    return outcome.status == TuStatus::Indexed;
+                                  }),
+                      diagnostics);
   if (opts.enableDefaultArgDiag)
     analyzeDefaultArgDivergence(index, diagnostics);
   if (opts.enableStaticInitOrderDiag)
