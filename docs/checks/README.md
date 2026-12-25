@@ -80,6 +80,7 @@ initial seeding and may evolve. Organizations can define their own groups
 | [void-context-type-mismatch](void-context-type-mismatch.md) | off | warning | — | An object passed through a `void *` to a function in any TU that casts it to an unrelated type |
 | [error-pointer-mismatch](error-pointer-mismatch.md) | off | warning | — | A result tested only for null that can be an error pointer (`ERR_PTR`, `MAP_FAILED`), or the reverse, and is then dereferenced |
 | [allocator-mismatch](allocator-mismatch.md) | off | warning, note when a TU failed to parse | — | Memory released by a function of another family than allocated it: `malloc` and `delete`, `new[]` and `free`, `vmalloc` and `kfree` |
+| [uninitialized-callback-field](uninitialized-callback-field.md) | off | warning, note when a TU failed to parse | — | A function that returns an object from `malloc` without setting a function-pointer member that code in any TU reads |
 
 Severity is the SARIF `level` and what `--fail-on` compares against:
 `error` for ill-formed programs (IFNDR, ODR), `warning` for proven

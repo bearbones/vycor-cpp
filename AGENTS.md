@@ -327,6 +327,13 @@ Enabling one turns the `--checkpoint` journal off. Tests:
   that can reach it is reported, and one unknown value silences it.
   Releases through a parameter count when the function always makes them.
   Reference: `docs/checks/allocator-mismatch.md`.
+- `uninitialized-callback-field` (`check/CallbackField.cpp`): a function
+  returns an object from memory nobody cleared (`malloc`, a wrapper that
+  only returns such memory, `new T` without a constructor), and a
+  function-pointer member some TU reads is set neither there, nor by a
+  function the pointer is handed to, nor by a caller. Memory cleared or
+  copied over, or given to code without an indexed body, counts as set.
+  Reference: `docs/checks/uninitialized-callback-field.md`.
 
 ### `morph` — AST-Based Transformations
 

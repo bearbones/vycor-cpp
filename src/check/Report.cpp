@@ -349,6 +349,7 @@ Severity checkSeverity(const std::string &check) {
       {"void-context-type-mismatch", Severity::Warning},
       {"error-pointer-mismatch", Severity::Warning},
       {"allocator-mismatch", Severity::Warning},
+      {"uninitialized-callback-field", Severity::Warning},
   };
   auto it = table.find(check);
   return it == table.end() ? Severity::Warning : it->second;

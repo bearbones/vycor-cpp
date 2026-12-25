@@ -1926,3 +1926,156 @@ void drop(Owner &o) {
 )cpp"}});
   CHECK(lines(found) == Lines{});
 }
+
+
+// ---------------------------------------------------------------------------
+// uninitialized-callback-field
+// ---------------------------------------------------------------------------
+
+namespace {
+std::vector<Diagnostic>
+callbackFields(const std::map<std::string, std::string> &f) {
+  return FactFixture(f).run("uninitialized-callback-field");
+}
+const char *const kOpsHeader = R"cpp(#pragma once
+struct Ops {
+  int id;
+  void (*open)(int);
+  void (*close)(int);
+  void (*unused)(int);
+};
+void do_open(int);
+void do_close(int);
+void set_close(Ops *ops);
+void set_close_deeper(Ops *ops);
+void only_reads(const Ops *ops);
+void outside(Ops *ops);
+Ops *make_and_leave_close();
+)cpp";
+const char *const kOpsUse = R"cpp(#include "ops.h"
+void use(Ops *ops) {
+  if (ops->close) ops->close(ops->id);
+  ops->open(1);
+}
+void set_close(Ops *ops) { ops->close = do_close; }
+void set_close_deeper(Ops *ops) { set_close(ops); }
+void only_reads(const Ops *ops) { if (ops->id) do_open(ops->id); }
+)cpp";
+} // namespace
+
+TEST_CASE("callback-field: a member no code sets on the returned object",
+          "[check][callback-field]") {
+  const auto found = callbackFields({{"ops.h", kOpsHeader},
+                                     {"use.cpp", kOpsUse},
+                                     {"make.cpp", R"cpp(#include "ops.h"
+#include <stdlib.h>
+#include <string.h>
+Ops *left() {
+  Ops *ops = (Ops *)malloc(sizeof(Ops));
+  if (!ops) return 0;
+  ops->open = do_open;
+  only_reads(ops);
+  return ops;
+}
+Ops *all_here() {
+  Ops *ops = (Ops *)malloc(sizeof(Ops));
+  ops->open = do_open; ops->close = 0;
+  return ops;
+}
+Ops *by_helper() {
+  Ops *ops = (Ops *)malloc(sizeof(Ops));
+  ops->open = do_open; set_close_deeper(ops);
+  return ops;
+}
+Ops *cleared() {
+  Ops *ops = (Ops *)malloc(sizeof(Ops));
+  memset(ops, 0, sizeof(*ops));
+  ops->open = do_open;
+  return ops;
+}
+Ops *copied(const Ops &from) {
+  Ops *ops = (Ops *)malloc(sizeof(Ops));
+  *ops = from;
+  return ops;
+}
+Ops *unknown_helper() {
+  Ops *ops = (Ops *)malloc(sizeof(Ops));
+  ops->open = do_open; outside(ops);
+  return ops;
+}
+Ops *from_calloc() {
+  Ops *ops = (Ops *)calloc(1, sizeof(Ops));
+  ops->open = do_open;
+  return ops;
+}
+)cpp"}});
+  CHECK(lines(found) == Lines{"make.cpp:5"});
+  REQUIRE(found.size() == 1);
+  CHECK(mentions(found[0], "never sets 'close'"));
+}
+
+TEST_CASE("callback-field: a caller may finish the object",
+          "[check][callback-field]") {
+  const auto found = callbackFields({{"ops.h", kOpsHeader},
+                                     {"use.cpp", kOpsUse},
+                                     {"make.cpp", R"cpp(#include "ops.h"
+#include <stdlib.h>
+Ops *make_and_leave_close() {
+  Ops *ops = (Ops *)malloc(sizeof(Ops));
+  ops->open = do_open;
+  return ops;
+}
+)cpp"},
+                                     {"finish.cpp", R"cpp(#include "ops.h"
+Ops *finish() {
+  Ops *ops = make_and_leave_close();
+  set_close(ops);
+  return ops;
+}
+)cpp"}});
+  CHECK(lines(found) == Lines{});
+}
+
+TEST_CASE("callback-field: new without a constructor leaves the memory",
+          "[check][callback-field]") {
+  const auto found = callbackFields({{"ops.h", kOpsHeader},
+                                     {"use.cpp", kOpsUse},
+                                     {"make.cpp", R"cpp(#include "ops.h"
+Ops *plain() { Ops *ops = new Ops; ops->open = do_open; return ops; }
+Ops *value() { Ops *ops = new Ops(); ops->open = do_open; return ops; }
+Ops *braces() { Ops *ops = new Ops{}; ops->open = do_open; return ops; }
+struct Built { Built(); void (*run)(int); };
+void go(Built *b) { b->run(1); }
+Built *built() { Built *b = new Built; return b; }
+)cpp"}});
+  CHECK(lines(found) == Lines{"make.cpp:2"});
+}
+
+TEST_CASE("callback-field: an object finished where it is kept",
+          "[check][callback-field]") {
+  const auto found = callbackFields({{"ops.h", kOpsHeader},
+                                     {"use.cpp", kOpsUse},
+                                     {"make.cpp", R"cpp(#include "ops.h"
+#include <stdlib.h>
+#define MAKE(name) Ops *name() { \
+    Ops *ops = (Ops *)malloc(sizeof(Ops)); ops->open = do_open; return ops; }
+MAKE(kept)
+MAKE(handed)
+MAKE(either)
+MAKE(never)
+Ops *by_address() {
+  Ops *ops = (Ops *)malloc(sizeof(Ops));
+  ops->open = do_open;
+  void (**slot)(int) = &ops->close;
+  *slot = do_close;
+  return ops;
+}
+struct Owner { Ops *ops; };
+void own(Owner &o) { o.ops = kept(); o.ops->close = do_close; }
+void own2(Owner &o) { o.ops = handed(); set_close(o.ops); }
+void own3(bool c) { Ops *ops; if (c) ops = either(); else ops = 0;
+                    if (!c) ops = by_address(); ops->close = do_close; }
+void own4(Owner &o) { o.ops = never(); }
+)cpp"}});
+  CHECK(lines(found) == Lines{"make.cpp:8"});
+}
