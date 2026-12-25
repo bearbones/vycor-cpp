@@ -29,14 +29,18 @@
 
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace vycor {
 namespace {
 
 // The two ways to report failure through a pointer.
-enum Failure : uint32_t { kNone = 0, kNull = 1, kError = 2, kBoth = 3 };
+enum Failure : uint32_t { kNull = 1, kError = 2, kBoth = 3 };
+// What a condition leaves possible also has the pointer that is good.
+constexpr uint32_t kGood = 4, kAny = kBoth | kGood;
 
 // ---------------------------------------------------------------------------
 // Records of one TU's facts. A <source> is a function, or a member that
@@ -125,12 +129,15 @@ private:
     uint32_t param = 0;
     clang::SourceLocation at;
     uint32_t tested = 0; // Failure bits
+    bool kept = false;   // reported by kept()
   };
 
   // A condition the code being read depends on.
   struct Condition {
-    const clang::Expr *expr;
-    bool holds; // the branch taken when it is true
+    const clang::Expr *expr; // nullptr: not known
+    bool holds;              // the branch taken when it is true
+    size_t since;            // values_ from here on are younger than it
+    bool afterExit = false;  // the other branch leaves
   };
 
   void function(const clang::FunctionDecl *fn) {
@@ -139,6 +146,10 @@ private:
     places_.clear();
     conditions_.clear();
     fields_.clear();
+    globals_.clear();
+    escaped_.clear();
+    caseWrites_.clear();
+    discarded_ = nullptr;
     for (const clang::ParmVarDecl *param : fn->parameters()) {
       if (!param->getType()->isPointerType())
         continue;
@@ -147,21 +158,41 @@ private:
       value.param = param->getFunctionScopeIndex();
       places_[placeOf(param)] = add(value);
     }
+    if (const auto *made = llvm::dyn_cast<clang::CXXConstructorDecl>(fn))
+      for (const clang::CXXCtorInitializer *init : made->inits()) {
+        walk(init->getInit());
+        if (init->isMemberInitializer())
+          binding(init->getMember(), init->getInit());
+      }
     walk(fn->getBody());
     kept();
   }
 
-  // Results that members still hold when the function ends.
+  // Results that members still hold where the function ends.
   void kept() {
     for (const auto &[place, field] : fields_) {
       auto it = places_.find(place);
       if (it == places_.end())
         continue;
-      const Value &value = values_[it->second];
+      Value &value = values_[it->second];
       if (value.kind == Value::Call && value.tested != 0 &&
-          value.tested != kBoth)
+          value.tested != kBoth && !std::exchange(value.kept, true))
         use(value, value.at, names_.key(field), kMember);
     }
+  }
+
+  // A member of a local object is gone with it.
+  static bool inLocalObject(const clang::MemberExpr *member) {
+    const clang::Expr *base = member;
+    while (const auto *at = llvm::dyn_cast<clang::MemberExpr>(base)) {
+      if (at->isArrow())
+        return false;
+      base = at->getBase()->IgnoreParens();
+    }
+    const auto *ref = llvm::dyn_cast<clang::DeclRefExpr>(base);
+    const auto *var =
+        ref ? llvm::dyn_cast<clang::VarDecl>(ref->getDecl()) : nullptr;
+    return var && var->hasLocalStorage() && !var->getType()->isReferenceType();
   }
 
   uint32_t add(Value value) {
@@ -194,6 +225,44 @@ private:
         op && op->getOpcode() == clang::BO_Assign)
       return placeOf(op->getLHS());
     return {};
+  }
+
+  void put(const std::string &place, uint32_t value) {
+    places_[place] = escaped_.count(place) ? 0 : value;
+  }
+
+  // From here on, what the expression names can change at any time.
+  void escapes(const clang::Expr *expr) {
+    if (const std::string place = placeOf(expr); !place.empty()) {
+      escaped_.insert(place);
+      places_[place] = 0;
+    }
+  }
+
+  // Calls fn with the known members of what a place names or points to.
+  template <class Fn> void members(const std::string &place, Fn fn) {
+    const std::string prefix = place + ".";
+    for (auto it = places_.lower_bound(prefix);
+         it != places_.end() && llvm::StringRef(it->first).starts_with(prefix);
+         ++it)
+      fn(it->second);
+  }
+
+  // The places a statement assigns.
+  std::set<std::string> writesOf(const clang::Stmt *stmt) const {
+    std::set<std::string> written;
+    forEachStmt(stmt, [&](const clang::Stmt *inner) {
+      if (const auto *op = llvm::dyn_cast<clang::BinaryOperator>(inner);
+          op && op->isAssignmentOp())
+        written.insert(placeOf(op->getLHS()));
+    });
+    return written;
+  }
+
+  void forgetAll(const std::set<std::string> &places) {
+    for (const std::string &place : places)
+      if (auto it = places_.find(place); it != places_.end())
+        it->second = 0;
   }
 
   // The value an expression has, as an index into values_.
@@ -235,7 +304,11 @@ private:
       if (isErrorCast(callee))
         return 0; // the error of another pointer: see returned()
       if (isMadeError(callee)) {
-        value.kind = Value::Error;
+        const auto number =
+            call->getNumArgs() == 1 && !call->getArg(0)->isValueDependent()
+                ? call->getArg(0)->getIntegerConstantExpr(context_)
+                : std::nullopt;
+        value.kind = number && number->isZero() ? Value::Null : Value::Error;
         return add(value);
       }
       value.source = names_.key(callee).str();
@@ -286,9 +359,60 @@ private:
   void walk(const clang::Stmt *stmt) {
     if (!stmt)
       return;
-    if (llvm::isa<clang::LambdaExpr, clang::UnaryExprOrTypeTraitExpr,
-                  clang::CXXTypeidExpr, clang::CXXNoexceptExpr>(stmt))
+    if (llvm::isa<clang::UnaryExprOrTypeTraitExpr, clang::CXXTypeidExpr,
+                  clang::CXXNoexceptExpr>(stmt))
       return;
+    if (const auto *lambda = llvm::dyn_cast<clang::LambdaExpr>(stmt)) {
+      for (const clang::LambdaCapture &capture : lambda->captures())
+        if (capture.capturesVariable() &&
+            capture.getCaptureKind() == clang::LCK_ByRef) {
+          const std::string place = placeOf(capture.getCapturedVar());
+          escaped_.insert(place);
+          places_[place] = 0;
+        }
+      return;
+    }
+    if (const auto *choice = llvm::dyn_cast<clang::GenericSelectionExpr>(stmt)) {
+      if (!choice->isResultDependent())
+        walk(choice->getResultExpr());
+      return;
+    }
+    if (const auto *block = llvm::dyn_cast<clang::CompoundStmt>(stmt)) {
+      const clang::Stmt *before = nullptr;
+      for (const clang::Stmt *child : block->body()) {
+        // Only a jump from elsewhere gets to a label behind an exit.
+        if (before && llvm::isa<clang::LabelStmt>(child) && leaves(before)) {
+          kept();
+          for (auto &[place, value] : places_)
+            if (values_[value].kind != Value::Param &&
+                values_[value].kind != Value::Member)
+              value = 0;
+        }
+        if (const auto *expr = llvm::dyn_cast<clang::Expr>(child))
+          discarded_ = stripCasts(expr);
+        walk(child);
+        before = child;
+      }
+      return;
+    }
+    if (const auto *attempt = llvm::dyn_cast<clang::CXXTryStmt>(stmt)) {
+      const std::map<std::string, uint32_t> before = places_;
+      walk(attempt->getTryBlock());
+      const std::set<std::string> written = writesOf(attempt->getTryBlock());
+      std::map<std::string, uint32_t> after = std::move(places_);
+      for (unsigned i = 0; i < attempt->getNumHandlers(); ++i) {
+        const clang::Stmt *body = attempt->getHandler(i)->getHandlerBlock();
+        places_ = before;
+        forgetAll(written);
+        branch(nullptr, true, body);
+        if (leaves(body))
+          continue;
+        join(after);
+        after = std::move(places_);
+      }
+      places_ = std::move(after);
+      return;
+    }
     if (const auto *test = llvm::dyn_cast<clang::IfStmt>(stmt)) {
       walk(test->getInit());
       if (test->getConditionVariableDeclStmt())
@@ -303,16 +427,17 @@ private:
       return;
     }
     if (const auto *loop = llvm::dyn_cast<clang::WhileStmt>(stmt)) {
+      if (loop->getConditionVariableDeclStmt())
+        walk(loop->getConditionVariableDeclStmt());
       condition(loop->getCond());
-      branches(loop->getCond(), loop->getBody(), nullptr);
+      looped(loop->getCond(), loop->getBody(), nullptr);
       return;
     }
     if (const auto *loop = llvm::dyn_cast<clang::ForStmt>(stmt)) {
       walk(loop->getInit());
       if (loop->getCond())
         condition(loop->getCond());
-      branches(loop->getCond(), loop->getBody(), nullptr);
-      walk(loop->getInc());
+      looped(loop->getCond(), loop->getBody(), loop->getInc());
       return;
     }
     if (const auto *loop = llvm::dyn_cast<clang::DoStmt>(stmt)) {
@@ -323,9 +448,16 @@ private:
     if (const auto *cases = llvm::dyn_cast<clang::SwitchStmt>(stmt)) {
       walk(cases->getInit());
       walk(cases->getCond());
-      branch(cases->getCond(), true, cases->getBody());
+      // A case is reached with what was there before the switch, or from
+      // the case above it.
+      caseWrites_.push_back(writesOf(cases->getBody()));
+      branch(nullptr, true, cases->getBody());
+      forgetAll(caseWrites_.back());
+      caseWrites_.pop_back();
       return;
     }
+    if (llvm::isa<clang::SwitchCase>(stmt) && !caseWrites_.empty())
+      forgetAll(caseWrites_.back());
     if (const auto *op = llvm::dyn_cast<clang::BinaryOperator>(stmt)) {
       binary(op);
       return;
@@ -341,18 +473,34 @@ private:
         if (const auto *var = llvm::dyn_cast<clang::VarDecl>(decl);
             var && var->hasInit()) {
           walk(var->getInit());
-          if (var->getType()->isPointerType())
-            places_[placeOf(var)] = valueOf(var->getInit());
+          if (var->isStaticLocal())
+            globals_.insert(placeOf(var)); // initialized once
+          else if (var->getType()->isPointerType())
+            put(placeOf(var), valueOf(var->getInit()));
+          else if (isWritable(var->getType()))
+            escapes(var->getInit());
         }
       return;
     }
     if (const auto *op = llvm::dyn_cast<clang::UnaryOperator>(stmt);
         op && op->getOpcode() == clang::UO_AddrOf) {
-      // &p->member computes an address and reads nothing.
-      const auto *member = llvm::dyn_cast<clang::MemberExpr>(
-          op->getSubExpr()->IgnoreParens());
-      walk(member ? member->getBase() : op->getSubExpr());
+      address(op->getSubExpr());
       forget(op->getSubExpr());
+      return;
+    }
+    if (const auto *cast = llvm::dyn_cast<clang::CastExpr>(stmt);
+        cast && cast->getCastKind() == clang::CK_ArrayToPointerDecay) {
+      address(cast->getSubExpr());
+      return;
+    }
+    if (const auto *index = llvm::dyn_cast<clang::ArraySubscriptExpr>(stmt)) {
+      walk(index->getIdx());
+      if (const clang::Expr *array = arrayOf(index)) {
+        walk(array);
+      } else {
+        walk(index->getBase());
+        dereferenced(index->getBase(), index->getBeginLoc());
+      }
       return;
     }
     for (const clang::Stmt *child : stmt->children())
@@ -367,9 +515,6 @@ private:
     } else if (const auto *member = llvm::dyn_cast<clang::MemberExpr>(stmt)) {
       if (member->isArrow())
         dereferenced(member->getBase(), member->getMemberLoc());
-    } else if (const auto *index =
-                   llvm::dyn_cast<clang::ArraySubscriptExpr>(stmt)) {
-      dereferenced(index->getBase(), index->getBeginLoc());
     } else if (const auto *cast = llvm::dyn_cast<clang::CastExpr>(stmt)) {
       // Whatever is done with the number may be a test.
       if (cast->getCastKind() == clang::CK_PointerToIntegral)
@@ -380,6 +525,52 @@ private:
       bindings(list);
     } else if (const auto *call = llvm::dyn_cast<clang::CallExpr>(stmt)) {
       called(call);
+    } else if (const auto *made =
+                   llvm::dyn_cast<clang::CXXConstructExpr>(stmt)) {
+      const clang::CXXConstructorDecl *callee = made->getConstructor();
+      for (unsigned i = 0;
+           i < std::min(made->getNumArgs(), callee->getNumParams()); ++i)
+        if (isWritable(callee->getParamDecl(i)->getType()))
+          escapes(made->getArg(i));
+    }
+  }
+
+  static bool isWritable(clang::QualType type) {
+    return type->isReferenceType() &&
+           !type.getNonReferenceType().isConstQualified();
+  }
+
+  // The array an element is read from, or nullptr for a pointer.
+  static const clang::Expr *arrayOf(const clang::ArraySubscriptExpr *index) {
+    const auto *cast = llvm::dyn_cast<clang::ImplicitCastExpr>(
+        index->getBase()->IgnoreParens());
+    return cast && cast->getCastKind() == clang::CK_ArrayToPointerDecay
+               ? cast->getSubExpr()
+               : nullptr;
+  }
+
+  // Where an object is, as in &p->member[i]: p itself is read, *p is not.
+  void address(const clang::Expr *expr) {
+    while (true) {
+      expr = expr->IgnoreParens();
+      if (const auto *member = llvm::dyn_cast<clang::MemberExpr>(expr)) {
+        expr = member->getBase();
+        if (!member->isArrow())
+          continue;
+      } else if (const auto *index =
+                     llvm::dyn_cast<clang::ArraySubscriptExpr>(expr)) {
+        walk(index->getIdx());
+        if (const clang::Expr *array = arrayOf(index)) {
+          expr = array;
+          continue;
+        }
+        expr = index->getBase();
+      } else if (const auto *op = llvm::dyn_cast<clang::UnaryOperator>(expr);
+                 op && op->getOpcode() == clang::UO_Deref) {
+        expr = op->getSubExpr();
+      }
+      walk(expr);
+      return;
     }
   }
 
@@ -395,13 +586,36 @@ private:
   void branch(const clang::Expr *cond, bool holds, const clang::Stmt *body) {
     if (!body)
       return;
-    conditions_.push_back({cond, holds});
+    const size_t outside = conditions_.size();
+    conditions_.push_back({cond, holds, values_.size()});
     walk(body);
-    conditions_.pop_back();
+    conditions_.resize(outside, {nullptr, true, 0});
+  }
+
+  // A loop without a condition is left by a break or not at all: what its
+  // body assigns is not what was there before it.
+  void looped(const clang::Expr *cond, const clang::Stmt *body,
+              const clang::Expr *step) {
+    bool endless = !cond;
+    if (cond && !cond->isValueDependent()) {
+      bool value = false;
+      endless = cond->EvaluateAsBooleanCondition(value, context_) && value;
+    }
+    if (!endless) {
+      branches(cond, body, nullptr);
+      walk(step);
+      return;
+    }
+    const size_t outside = conditions_.size();
+    walk(body);
+    walk(step);
+    conditions_.resize(outside, {nullptr, true, 0});
+    forgetAll(writesOf(body));
   }
 
   // Two ways through the code. One that leaves says nothing about what
-  // follows; where the two disagree on a value, it is unknown.
+  // follows, which then depends on the condition; where the two disagree on
+  // a value, it is unknown.
   void branches(const clang::Expr *cond, const clang::Stmt *whenTrue,
                 const clang::Stmt *whenFalse) {
     const std::map<std::string, uint32_t> before = places_;
@@ -409,12 +623,19 @@ private:
     std::map<std::string, uint32_t> after = std::move(places_);
     places_ = before;
     branch(cond, false, whenFalse);
-    if (leaves(whenTrue))
-      return;
-    if (leaves(whenFalse)) {
-      places_ = std::move(after);
+    if (leaves(whenTrue)) {
+      conditions_.push_back({cond, false, values_.size(), true});
       return;
     }
+    if (leaves(whenFalse)) {
+      places_ = std::move(after);
+      conditions_.push_back({cond, true, values_.size(), true});
+      return;
+    }
+    join(after);
+  }
+
+  void join(const std::map<std::string, uint32_t> &after) {
     // A member first read in one branch still holds what it held before.
     const auto isMember = [&](uint32_t value) {
       return values_[value].kind == Value::Member;
@@ -443,11 +664,23 @@ private:
   }
 
   void binary(const clang::BinaryOperator *op) {
+    // A long sum is as deep as it has terms.
+    while (op->isAdditiveOp() || op->isMultiplicativeOp() ||
+           op->isBitwiseOp() || op->isShiftOp()) {
+      walk(op->getRHS());
+      const auto *left =
+          llvm::dyn_cast<clang::BinaryOperator>(op->getLHS()->IgnoreParens());
+      if (!left) {
+        walk(op->getLHS());
+        return;
+      }
+      op = left;
+    }
     if (op->isLogicalOp()) {
       walk(op->getLHS());
       testedNull(op->getLHS());
       conditions_.push_back(
-          {op->getLHS(), op->getOpcode() == clang::BO_LAnd});
+          {op->getLHS(), op->getOpcode() == clang::BO_LAnd, values_.size()});
       walk(op->getRHS());
       testedNull(op->getRHS());
       conditions_.pop_back();
@@ -462,16 +695,28 @@ private:
              it != places_.end() && llvm::StringRef(it->first)
                                         .starts_with(place + ".");)
           it = places_.erase(it);
-        places_[place] = op->getOpcode() == clang::BO_Assign &&
-                                 op->getType()->isPointerType()
-                             ? valueOf(op->getRHS())
-                             : 0;
+        put(place, op->getOpcode() == clang::BO_Assign &&
+                           op->getType()->isPointerType()
+                       ? valueOf(op->getRHS())
+                       : 0);
+        if (const auto *ref = llvm::dyn_cast<clang::DeclRefExpr>(
+                stripCasts(op->getLHS())))
+          if (const auto *var = llvm::dyn_cast<clang::VarDecl>(ref->getDecl());
+              var && var->hasGlobalStorage())
+            globals_.insert(place);
       }
       if (const auto *member = llvm::dyn_cast<clang::MemberExpr>(
               op->getLHS()->IgnoreParens()))
         if (const auto *field =
-                llvm::dyn_cast<clang::FieldDecl>(member->getMemberDecl()))
-          fields_.try_emplace(placeOf(op->getLHS()), field);
+                llvm::dyn_cast<clang::FieldDecl>(member->getMemberDecl());
+            field && !inLocalObject(member)) {
+          std::string place = placeOf(op->getLHS());
+          if (std::none_of(fields_.begin(), fields_.end(),
+                           [&](const auto &held) {
+                             return held.first == place;
+                           }))
+            fields_.emplace_back(std::move(place), field);
+        }
       if (const auto *member = llvm::dyn_cast<clang::MemberExpr>(
               op->getLHS()->IgnoreParens()))
         binding(member->getMemberDecl(), op->getRHS());
@@ -498,10 +743,12 @@ private:
 
   // The pointer p in &p->member: who reads the member reads through p.
   static const clang::Expr *objectIn(const clang::Expr *arg) {
-    const auto *op = llvm::dyn_cast<clang::UnaryOperator>(stripCasts(arg));
-    if (!op || op->getOpcode() != clang::UO_AddrOf)
+    const clang::Expr *at = stripCasts(arg);
+    if (const auto *op = llvm::dyn_cast<clang::UnaryOperator>(at);
+        op && op->getOpcode() == clang::UO_AddrOf)
+      at = op->getSubExpr()->IgnoreParens();
+    else if (!at->getType()->isArrayType())
       return arg;
-    const clang::Expr *at = op->getSubExpr()->IgnoreParens();
     while (const auto *member = llvm::dyn_cast<clang::MemberExpr>(at)) {
       if (member->isArrow())
         return member->getBase();
@@ -512,7 +759,9 @@ private:
 
   void called(const clang::CallExpr *call) {
     const clang::FunctionDecl *callee = calleeOf(call);
+    const bool dropped = call == discarded_;
     if (!callee) {
+      changedByCall();
       if (inCondition_)
         for (const clang::Expr *arg : call->arguments())
           tested(arg, kBoth);
@@ -527,19 +776,40 @@ private:
     }
     if (isMadeError(callee) || isErrorCast(callee))
       return;
-    if (isDispatched(call))
-      return;
+    changedByCall();
+    // A function whose answer is used may be a test of its own.
+    const bool answers =
+        inCondition_ != 0 ||
+        (!dropped && callee->getReturnType()->isIntegralOrEnumerationType());
     const llvm::ArrayRef<const clang::Expr *> args = argumentsOf(call, callee);
     const size_t count = std::min<size_t>(args.size(), callee->getNumParams());
     for (size_t i = 0; i < count; ++i) {
-      if (!callee->getParamDecl(i)->getType()->isPointerType())
+      const clang::QualType type = callee->getParamDecl(i)->getType();
+      if (isWritable(type))
+        forget(args[i]);
+      if (type->isPointerType() && !isDispatched(call))
+        used(objectIn(args[i]), args[i]->getBeginLoc(), names_.key(callee),
+             static_cast<uint32_t>(i));
+      if (!answers || !(type->isPointerType() || type->isReferenceType()))
         continue;
-      used(objectIn(args[i]), args[i]->getBeginLoc(), names_.key(callee),
-           static_cast<uint32_t>(i));
-      // A function whose answer decides may be a test of its own.
-      if (inCondition_)
-        tested(args[i], kBoth);
+      tested(args[i], kBoth);
+      // Within a condition, also of what the argument points to.
+      if (const std::string place = placeOf(args[i]);
+          inCondition_ && !place.empty())
+        members(place, [&](uint32_t value) {
+          if (value != 0)
+            values_[value].tested = kBoth;
+        });
     }
+  }
+
+  // A function that is called can assign what others can reach.
+  void changedByCall() {
+    for (auto &[place, value] : places_)
+      if ((values_[value].kind == Value::Null ||
+           values_[value].kind == Value::Error) &&
+          (place.find('.') != std::string::npos || globals_.count(place)))
+        value = 0;
   }
 
   // ---- events ---------------------------------------------------------
@@ -577,24 +847,36 @@ private:
   }
 
   void forget(const clang::Expr *expr) {
-    if (const std::string place = placeOf(expr); !place.empty())
+    if (const std::string place = placeOf(expr); !place.empty()) {
       places_[place] = 0;
+      members(place, [](uint32_t &value) { value = 0; });
+    }
   }
 
   void dereferenced(const clang::Expr *expr, clang::SourceLocation at) {
     used(expr, at, {}, 0);
   }
 
-  // Whether every condition around the code is about this expression.
+  // Whether every condition around the code is about this expression, or an
+  // early exit for a reason that callers cannot know: one that is not about
+  // a parameter or what is reached from one.
   bool onlyItsOwnConditions(const clang::Expr *expr) const {
     const std::string place = placeOf(expr);
     for (const Condition &around : conditions_) {
-      bool own = false;
+      bool own = around.afterExit, mentioned = false;
       if (around.expr)
         forEachStmt(around.expr, [&](const clang::Stmt *inner) {
-          if (const auto *part = llvm::dyn_cast<clang::DeclRefExpr>(inner))
-            own = own || placeOf(part) == place;
+          if (const auto *part = llvm::dyn_cast<clang::Expr>(inner))
+            mentioned = mentioned || placeOf(part) == place;
+          const auto *ref = llvm::dyn_cast<clang::DeclRefExpr>(inner);
+          const auto *var =
+              ref ? llvm::dyn_cast<clang::VarDecl>(ref->getDecl()) : nullptr;
+          if (llvm::isa<clang::CXXThisExpr>(inner) ||
+              (var && (llvm::isa<clang::ParmVarDecl>(var) ||
+                       var->hasGlobalStorage())))
+            own = false;
         });
+      own = own || mentioned;
       if (!own)
         return false;
     }
@@ -605,9 +887,11 @@ private:
   void used(const clang::Expr *expr, clang::SourceLocation at,
             llvm::StringRef callee, uint32_t calleeParam) {
     Value *value = held(expr);
-    if (!value || value->tested == kBoth)
+    if (!value)
       return;
-    const uint32_t reaching = kBoth & ~value->tested;
+    const uint32_t reaching = kBoth & ~value->tested & possible(expr);
+    if (reaching == 0)
+      return;
     if (value->kind == Value::Param || value->kind == Value::Member) {
       if (!onlyItsOwnConditions(expr))
         return;
@@ -651,59 +935,69 @@ private:
     out_.num(calleeParam);
   }
 
-  // Which failures a value is known to be, from the conditions around.
-  uint32_t knownFailure(const clang::Expr *expr) const {
+  // What the conditions around leave possible for a value.
+  uint32_t possible(const clang::Expr *expr) const {
     const std::string place = placeOf(expr);
-    if (place.empty())
-      return 0;
-    uint32_t known = 0;
+    auto held = places_.find(place);
+    if (place.empty() || held == places_.end())
+      return kAny;
+    uint32_t left = kAny;
     for (const Condition &around : conditions_)
-      if (around.expr)
-        known |= failureWhen(around.expr, around.holds, place);
-    return known;
+      if (around.expr && held->second < around.since)
+        left &= possibleWhen(around.expr, around.holds, place);
+    return left;
   }
 
-  uint32_t failureWhen(const clang::Expr *cond, bool holds,
-                       llvm::StringRef place) const {
+  uint32_t possibleWhen(const clang::Expr *cond, bool holds,
+                        llvm::StringRef place) const {
     cond = stripCasts(cond);
+    if (placeOf(cond) == place)
+      return holds ? kAny & ~kNull : uint32_t(kNull);
     if (const auto *op = llvm::dyn_cast<clang::UnaryOperator>(cond);
-        op && op->getOpcode() == clang::UO_LNot) {
-      if (placeOf(op->getSubExpr()) == place)
-        return holds ? kNull : kNone;
-      return failureWhen(op->getSubExpr(), !holds, place);
-    }
+        op && op->getOpcode() == clang::UO_LNot)
+      return possibleWhen(op->getSubExpr(), !holds, place);
     if (const auto *op = llvm::dyn_cast<clang::BinaryOperator>(cond)) {
-      if (op->isLogicalOp())
-        return failureWhen(op->getLHS(), holds, place) |
-               failureWhen(op->getRHS(), holds, place);
-      if (op->isEqualityOp()) {
-        const bool left = placeOf(op->getLHS()) == place;
-        if ((!left && placeOf(op->getRHS()) != place) ||
-            holds != (op->getOpcode() == clang::BO_EQ))
-          return 0;
-        const clang::Expr *with =
-            stripCasts(left ? op->getRHS() : op->getLHS());
-        return isMinusOne(with) ? kError
-               : with->isNullPointerConstant(
-                     context_, clang::Expr::NPC_ValueDependentIsNotNull)
-                   ? kNull
-                   : kNone;
+      if (op->isLogicalOp()) {
+        const uint32_t left = possibleWhen(op->getLHS(), holds, place);
+        const uint32_t right = possibleWhen(op->getRHS(), holds, place);
+        return holds == (op->getOpcode() == clang::BO_LAnd) ? left & right
+                                                            : left | right;
       }
-      return 0;
+      if (!op->isEqualityOp())
+        return kAny;
+      const bool left = placeOf(op->getLHS()) == place;
+      if (!left && placeOf(op->getRHS()) != place)
+        return kAny;
+      const clang::Expr *with =
+          stripCasts(left ? op->getRHS() : op->getLHS());
+      if (with->isValueDependent())
+        return kAny;
+      const uint32_t failure =
+          isMinusOne(with) ? uint32_t(kError)
+          : with->isNullPointerConstant(
+                context_, clang::Expr::NPC_ValueDependentIsNotNull)
+              ? uint32_t(kNull)
+              : 0;
+      if (failure == 0)
+        return kAny;
+      return holds == (op->getOpcode() == clang::BO_EQ) ? failure
+                                                        : kAny & ~failure;
     }
     if (const auto *call = llvm::dyn_cast<clang::CallExpr>(cond)) {
       const clang::FunctionDecl *callee = calleeOf(call);
       if (!callee || call->getNumArgs() == 0)
-        return 0;
+        return kAny;
       if (nameOf(callee) == "__builtin_expect")
-        return failureWhen(call->getArg(0), holds, place);
-      if (!holds || placeOf(call->getArg(0)) != place)
-        return 0;
-      return nameOf(callee) == "IS_ERR"           ? kError
-             : nameOf(callee) == "IS_ERR_OR_NULL" ? kBoth
-                                                  : kNone;
+        return possibleWhen(call->getArg(0), holds, place);
+      const uint32_t failures = nameOf(callee) == "IS_ERR" ? uint32_t(kError)
+                                : nameOf(callee) == "IS_ERR_OR_NULL"
+                                    ? uint32_t(kBoth)
+                                    : 0;
+      if (failures == 0 || placeOf(call->getArg(0)) != place)
+        return kAny;
+      return holds ? failures : kAny & ~failures;
     }
-    return 0;
+    return kAny;
   }
 
   // ---- what a function returns ----------------------------------------
@@ -711,7 +1005,7 @@ private:
   void returned(const clang::Expr *expr, clang::SourceLocation at) {
     expr = stripCasts(expr);
     if (const auto *pick = llvm::dyn_cast<clang::ConditionalOperator>(expr)) {
-      conditions_.push_back({pick->getCond(), true});
+      conditions_.push_back({pick->getCond(), true, values_.size()});
       returned(pick->getTrueExpr(), at);
       conditions_.back().holds = false;
       returned(pick->getFalseExpr(), at);
@@ -731,8 +1025,11 @@ private:
         return;
       }
     const uint32_t value = valueOf(expr);
-    const uint32_t known = knownFailure(expr);
-    returnedValue(value, known ? known : kBoth & ~values_[value].tested, at);
+    const uint32_t left = possible(expr);
+    // A test whose outcome is not known to matter here still counts.
+    returnedValue(value,
+                  left & kGood ? left & kBoth & ~values_[value].tested : left,
+                  at);
   }
 
   void returnedValue(uint32_t index, uint32_t failures,
@@ -776,6 +1073,8 @@ private:
         field->getType()->getPointeeType()->getAs<clang::FunctionType>();
     if (!type || !type->getReturnType()->isPointerType())
       return;
+    if (const auto *init = llvm::dyn_cast<clang::CXXDefaultInitExpr>(value))
+      value = init->getExpr();
     value = stripCasts(value);
     if (const auto *op = llvm::dyn_cast<clang::UnaryOperator>(value);
         op && op->getOpcode() == clang::UO_AddrOf)
@@ -818,8 +1117,12 @@ private:
   std::map<std::string, uint32_t> places_;
   std::vector<Condition> conditions_;
   unsigned inCondition_ = 0;
-  // The members results were stored to.
-  std::map<std::string, const clang::FieldDecl *> fields_;
+  // The members results were stored to, in that order.
+  std::vector<std::pair<std::string, const clang::FieldDecl *>> fields_;
+  std::set<std::string> globals_; // assigned here, and by whom else
+  std::set<std::string> escaped_; // written through a reference
+  std::vector<std::set<std::string>> caseWrites_; // by the switches around
+  const clang::Expr *discarded_ = nullptr; // whose value nobody reads
   llvm::StringSet<> visited_;
   llvm::StringSet<> memberReads_;
 };
@@ -868,7 +1171,7 @@ public:
     for (const char *key : kFailsWithMinusOne)
       contracts_[key].error = Witness{llvm::StringRef(key).substr(5), "", "", ""};
     for (const KnownRead &known : kKnownReads)
-      reads_[parameter(known.key, known.param)] = {kBoth, ""};
+      reads_[parameter(known.key, known.param)] = {kBoth, "", ""};
     for (const CheckFacts *facts : input.tus)
       read(facts->bytes);
   }
@@ -885,7 +1188,10 @@ public:
 private:
   struct ReadFact {
     uint32_t failures = 0;
-    llvm::StringRef site;
+    llvm::StringRef nullSite, errorSite;
+    llvm::StringRef &site(uint32_t failure) {
+      return failure == kNull ? nullSite : errorSite;
+    }
   };
 
   static std::string parameter(llvm::StringRef fn, uint32_t index) {
@@ -956,8 +1262,9 @@ private:
         if (!in.ok())
           return;
         ReadFact &fact = reads_[parameter(fn, param)];
-        if (fact.failures == 0)
-          fact.site = site;
+        for (uint32_t failure : {kNull, kError})
+          if (failures & ~fact.failures & failure)
+            fact.site(failure) = site;
         fact.failures |= failures;
         break;
       }
@@ -1009,13 +1316,14 @@ private:
         auto it = reads_.find(pass.to);
         if (it == reads_.end())
           continue;
-        const ReadFact to = it->second;
+        ReadFact to = it->second;
         ReadFact &own = reads_[pass.from];
         const uint32_t gained = to.failures & pass.failures & ~own.failures;
         if (!gained)
           continue;
-        if (own.failures == 0)
-          own.site = to.site;
+        for (uint32_t failure : {kNull, kError})
+          if (gained & failure)
+            own.site(failure) = to.site(failure);
         own.failures |= gained;
         changed = true;
       }
@@ -1055,8 +1363,8 @@ private:
   }
 
   // Callers that reach functions through a member do not know which one they
-  // get, so either side can be the one that is wrong. The side with fewer
-  // functions is reported.
+  // get, so either side can be the one that is wrong. It is the functions,
+  // when they are fewer and most callers test for the other failure.
   void judgeMember(llvm::StringRef field, uint32_t failure,
                    const std::vector<Caller> &callers,
                    std::vector<Diagnostic> &diagnostics) {
@@ -1072,7 +1380,10 @@ private:
       placed = placed && !witness.site.empty();
       failing.emplace(witness.site, witness);
     }
-    if (!placed || failing.size() > callers.size()) {
+    auto right = rightCallers_.find({field, failure});
+    if (!placed || failing.size() > callers.size() ||
+        (right != rightCallers_.end() &&
+         right->second.size() >= callers.size())) {
       for (const Caller &caller : callers)
         report(caller, failure, diagnostics);
       return;
@@ -1104,25 +1415,32 @@ private:
 
   void judge(const Use &use, llvm::StringSet<> &seen,
              std::vector<Diagnostic> &diagnostics) {
-    uint32_t reaching = use.reaching;
-    llvm::StringRef site = use.useSite;
-    if (!use.callee.empty()) {
-      auto it = reads_.find(parameter(use.callee, use.param));
-      if (it == reads_.end())
-        return;
-      reaching &= it->second.failures;
-      if (!it->second.site.empty())
-        site = it->second.site;
-    }
     auto it = contracts_.find(use.source);
     if (it == contracts_.end())
       return;
+    for (uint32_t failure : {kNull, kError})
+      if (const auto &witness = it->second.of(failure);
+          (use.tested & failure) && witness && !witness->through.empty())
+        rightCallers_[{witness->through, failure}].insert(use.site);
+    uint32_t reaching = use.reaching;
+    ReadFact read;
+    read.nullSite = read.errorSite = use.useSite;
+    if (!use.callee.empty()) {
+      auto passed = reads_.find(parameter(use.callee, use.param));
+      if (passed == reads_.end())
+        return;
+      reaching &= passed->second.failures;
+      for (uint32_t failure : {kNull, kError})
+        if (const llvm::StringRef at = passed->second.site(failure);
+            !at.empty())
+          read.site(failure) = at;
+    }
     for (uint32_t failure : {kNull, kError}) {
       const auto &witness = it->second.of(failure);
       if (!(reaching & failure) || !witness ||
           !seen.insert((use.callerName + "|" + use.site).str()).second)
         continue;
-      const Caller caller{&use, *witness, site};
+      const Caller caller{&use, *witness, read.site(failure)};
       if (witness->through.empty())
         report(caller, failure, diagnostics);
       else
@@ -1139,6 +1457,9 @@ private:
   // The callers that miss a failure which reached them through a member.
   std::map<std::pair<llvm::StringRef, uint32_t>, std::vector<Caller>>
       throughMembers_;
+  // By where they call, those that test for it.
+  std::map<std::pair<llvm::StringRef, uint32_t>, std::set<llvm::StringRef>>
+      rightCallers_;
 };
 
 } // namespace

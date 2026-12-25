@@ -51,8 +51,9 @@ less those tested for before: after `if (!p) return ERR_PTR(-ENOMEM);`,
 
 A call through a member that holds a function can return what any function
 stored to that member returns. Either side may then be the one that is
-wrong. The finding is at the side with fewer functions: at one driver's
-`return ERR_PTR(...)` when every caller of the member tests for null.
+wrong. The finding is at one driver's `return ERR_PTR(...)` when most callers
+of the member test for null and there are no fewer of them than functions
+that return one, and at the callers otherwise.
 
 A function of a header that is a single `return NULL;` or
 `return ERR_PTR(...);` stands for a feature that is not compiled in, and
@@ -63,13 +64,15 @@ does not count.
 `!p`, `if (p)` and comparisons with null test for null. `IS_ERR(p)`,
 `PTR_ERR_OR_ZERO(p)` and comparisons with `(void *)-1` test for an error
 pointer. `IS_ERR_OR_NULL(p)`, a conversion to an integer, a comparison with
-another pointer, and passing the pointer to a function within a condition
-count as a test for both.
+another pointer, and passing the pointer to a function whose integer result
+is used, or that is called within a condition, count as a test for both.
 
 The result is dereferenced when the caller does so (`p->x`, `*p`, `p[i]`),
 passes it to a function that dereferences that parameter without a test of
 its own, or leaves it in a member that some function dereferences without
-one.
+one. A dereference that depends on something else the caller can know, a
+parameter or a member, as in `if (!d->ready) return;`, does not count for
+those two.
 
 ## Limits
 
@@ -77,8 +80,10 @@ one.
 - Whether the caller can reach the failing return is not known: a function
   that returns null only for an argument the caller never passes is
   reported.
-- Tests are read in source order. Values that differ between two branches
-  are unknown after them.
+- Tests are read in source order. A value is unknown after two branches
+  that leave different ones, after a loop without a condition or a `switch`
+  that assigns it, and at a label that only a `goto` reaches: a function
+  whose failures all leave through `goto out;` returns nothing that is known.
 - Virtual calls are not followed.
 - Enabling the check turns `--checkpoint` off for the whole run. It adds no
   parse.

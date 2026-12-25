@@ -1363,6 +1363,136 @@ int j() { int *p = stub(); if (p == MAP_FAILED) return 0; return *p; }
   CHECK(lines(found) == Lines{"a.cpp:11", "a.cpp:5"});
 }
 
+TEST_CASE("error-pointer: only failures that can still be there",
+          "[check][error-pointer]") {
+  const auto found = errorPointers(
+      {{"err.h", kErrHeader + R"cpp(
+struct in { int a[4]; };
+struct dev { struct s *p, *q, *r; int on; };
+extern struct s one;
+struct s *null_or(int); struct s *err_or(int); struct s *both(int);
+)cpp"},
+       {"lib.c", R"cpp(#include "err.h"
+struct s one;
+struct s *null_or(int n) { if (n) return NULL; return &one; }
+struct s *err_or(int n) { if (n) return ERR_PTR(-5); return &one; }
+struct s *both(int n) { if (n) return NULL; return err_or(n); }
+)cpp"},
+       {"a.c", R"cpp(#include "err.h"
+void fill(struct dev *);
+int check(const struct s *);
+int check_dev(struct dev *);
+struct s *again(int n) {
+  struct s *p = null_or(n);
+  if (!p) { p = null_or(n + 1); if (!p) return ERR_PTR(-12); return p; }
+  return p;
+}
+struct s *mapped(int n) {
+  struct s *p = both(n);
+  if (IS_ERR_OR_NULL(p)) return p ? p : ERR_PTR(-12);
+  return p;
+}
+struct s *retried(int n) {
+  struct s *p = NULL;
+  for (;;) { p = err_or(n); if (IS_ERR(p) && n) continue; break; }
+  return p;
+}
+struct s *cased(int n) {
+  struct s *p = NULL;
+  switch (n) { case 1: p = &one; break; default: p = NULL; return ERR_PTR(-2); }
+  return p;
+}
+struct s *filled(void) { struct dev d; d.p = NULL; fill(&d); return d.p; }
+struct s *zero(int n) { if (n) return ERR_PTR(0); return &one; }
+struct s *jumped(int n) {
+  struct s *p = &one;
+  if (n) goto bad;
+  p = NULL;
+  fill(0);
+  return &one;
+bad:
+  return p;
+}
+int f1(void) { struct s *p = again(1); if (IS_ERR(p)) return 0; return p->x; }
+int f2(void) { struct s *p = mapped(1); if (IS_ERR(p)) return 0; return p->x; }
+int f3(void) { struct s *p = retried(1); if (IS_ERR(p)) return 0; return p->x; }
+int f4(void) { struct s *p = cased(1); if (IS_ERR(p)) return 0; return p->x; }
+int f5(void) { struct s *p = filled(); if (IS_ERR(p)) return 0; return p->x; }
+int f6(void) { struct s *p = zero(1); if (!p) return 0; return p->x; }
+int f7(void) { struct s *p = jumped(1); if (IS_ERR(p)) return 0; return p->x; }
+int f8(void) { struct s *p = null_or(1); if (IS_ERR(p)) return 0; int *x = &p->x; return p ? *x : 0; }
+int f9(int n) { struct s *p = null_or(1); if (IS_ERR(p)) return 0; struct s *q = &p[n]; return p ? q->x : 0; }
+int g1(void) { struct s *p = err_or(1); int r; if (!p) return 0; r = check(p); if (r) return r; return p->x; }
+int g2(struct dev *d) { d->p = err_or(1); if (!d->p) return 0; if (check_dev(d)) return 0; return d->p->x; }
+void g3(void) { struct dev d; d.q = null_or(1); if (IS_ERR(d.q)) return; fill(&d); }
+int g4(struct dev *d) { return d->q->x; }
+int g5(struct dev *d) { if (!d->on) return 0; return d->r->x; }
+int g6(struct dev *d) { struct s *p = null_or(1); d->r = p; if (IS_ERR(p)) return 1; d->on = 1; return 0; }
+int gate(struct s *p, int n) { if (!n) return 0; return p->x; }
+int g7(void) { struct s *p = null_or(1); if (IS_ERR(p)) return 0; return gate(p, p != 0); }
+)cpp"}});
+  CHECK(lines(found) == Lines{});
+}
+
+TEST_CASE("error-pointer: writes through references and lambdas",
+          "[check][error-pointer]") {
+  const auto found = errorPointers({{"a.cpp", R"cpp(
+struct S { int x; };
+extern S one;
+S *bad() { return reinterpret_cast<S *>(-1L); }
+bool make(S *&out);
+template <class F> void run(F f) { f(); }
+S *by_ref() { S *p = nullptr; if (!make(p)) return (S *)-1; return p; }
+S *by_lambda() { S *p = nullptr; run([&] { p = &one; }); return p; }
+S *by_alias() { S *p = nullptr; S *&r = p; r = &one; return p; }
+S *once() { static S *p = nullptr; run([] { p = &one; }); return p; }
+S *caught() {
+  S *p;
+  try { p = by_ref(); } catch (...) { p = nullptr; throw; }
+  return p;
+}
+S *err_or(int n) { if (n) return (S *)-1; return &one; }
+template <class T, class U> bool ne(const T &a, const U &b) { return a != b; }
+int f1() { S *p = by_ref(); if (p == (S *)-1) return 0; return p->x; }
+int f2() { S *p = by_lambda(); if (p == (S *)-1) return 0; return p->x; }
+int f3() { S *p = by_alias(); if (p == (S *)-1) return 0; return p->x; }
+int f4() { S *p = once(); if (p == (S *)-1) return 0; return p->x; }
+int f5() { S *p = caught(); if (p == (S *)-1) return 0; return p->x; }
+int f6() { S *p = err_or(1); if (!p) return 0; if (!ne(p, (S *)-1)) return 0; return p->x; }
+int f7() { while (S *p = err_or(1)) return p->x; return 0; }
+struct O { S *(*get)(int); S *(*other)(int) = err_or; O() : get(err_or) {} };
+int f8(O &o) { S *p = o.get(1); if (!p) return 0; return p->x; }
+)cpp"}});
+  CHECK(lines(found) == Lines{"a.cpp:16", "a.cpp:24"});
+}
+
+TEST_CASE("error-pointer: names the read the failure reaches, and the caller "
+          "that differs from the rest",
+          "[check][error-pointer]") {
+  std::string deep = "int deep(int a) { return a";
+  for (int i = 0; i < 20000; ++i)
+    deep += " + a";
+  const auto found = errorPointers(
+      {{"err.h", kErrHeader}, {"deep.c", deep + "; }\n"},
+       {"a.c", R"cpp(#include "err.h"
+struct dev { struct s *p; };
+struct ops { struct s *(*get)(int); };
+static struct s one;
+struct s *null_or(int n) { if (n) return NULL; return &one; }
+static struct s *get(int n) { if (n) return ERR_PTR(-5); return &one; }
+const struct ops o1 = { get };
+int guarded(struct dev *d) { if (!d->p) return 0; return d->p->x; }
+int bare(struct dev *d) { return d->p->x; }
+int store(struct dev *d) { d->p = null_or(1); if (IS_ERR(d->p)) return 1; return 0; }
+int g1(const struct ops *o) { struct s *p = o->get(1); if (IS_ERR(p)) return 0; return p->x; }
+int g2(const struct ops *o) { struct s *p = o->get(2); if (IS_ERR(p)) return 0; return p->x; }
+int bad(const struct ops *o) { struct s *p = o->get(1); if (!p) return 0; return p->x; }
+)cpp"}});
+  CHECK(lines(found) == Lines{"a.c:10", "a.c:13"});
+  REQUIRE(found.size() == 2);
+  CHECK(mentions(found[0], "a.c:9:"));
+}
+
 TEST_CASE("error-pointer: a table's functions or its callers, whichever are "
           "fewer",
           "[check][error-pointer]") {
