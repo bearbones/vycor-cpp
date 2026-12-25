@@ -25,12 +25,14 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/StringSwitch.h"
 
 #include <algorithm>
 #include <map>
 #include <optional>
+#include <tuple>
 
 namespace vycor {
 
@@ -130,20 +132,23 @@ bool returnsFixedText(const clang::FunctionDecl *fn) {
                    .Default(false);
 }
 
-// gettext and its relatives return the translation of an argument; the
-// headers say so with format_arg where they can.
-std::optional<unsigned> translatedArgument(const clang::FunctionDecl *fn) {
-  if (const auto *attr = fn->getAttr<clang::FormatArgAttr>()) {
-    const unsigned idx = attr->getFormatIdx().getASTIndex();
-    return idx;
-  }
+// gettext and its relatives return the translation of an argument, the
+// plural ones of either of two; the headers say so with format_arg where
+// they can.
+llvm::SmallVector<unsigned, 2>
+translatedArguments(const clang::FunctionDecl *fn) {
+  llvm::SmallVector<unsigned, 2> out;
+  for (const auto *attr : fn->specific_attrs<clang::FormatArgAttr>())
+    out.push_back(attr->getFormatIdx().getASTIndex());
   const clang::IdentifierInfo *id = fn->getIdentifier();
-  if (!id)
-    return std::nullopt;
-  return llvm::StringSwitch<std::optional<unsigned>>(id->getName())
-      .Cases("gettext", "_", "N_", "ngettext", 0u)
-      .Cases("dgettext", "dcgettext", "dngettext", 1u)
-      .Default(std::nullopt);
+  if (!out.empty() || !id)
+    return out;
+  return llvm::StringSwitch<llvm::SmallVector<unsigned, 2>>(id->getName())
+      .Cases("gettext", "_", "N_", {0})
+      .Cases("dgettext", "dcgettext", {1})
+      .Case("ngettext", {0, 1})
+      .Cases("dngettext", "dcngettext", {1, 2})
+      .Default({});
 }
 
 // The index of a function's format parameter when its declaration carries
@@ -168,6 +173,16 @@ bool hasFormatAttr(const clang::FunctionDecl *fn) {
 
 bool isVaList(const clang::ASTContext &context, clang::QualType type) {
   const clang::QualType builtin = context.getBuiltinVaListType();
+  if (builtin->isPointerType()) {
+    // Where it is a plain char *, only the name tells one from a buffer.
+    while (const auto *alias = type->getAs<clang::TypedefType>()) {
+      const llvm::StringRef name = alias->getDecl()->getName();
+      if (name == "va_list" || name.ends_with("_va_list"))
+        return true;
+      type = alias->desugar();
+    }
+    return false;
+  }
   if (context.hasSameUnqualifiedType(type, builtin))
     return true;
   return builtin->isArrayType() &&
@@ -274,6 +289,7 @@ private:
     fn_ = nullptr;
     assignments_.clear();
     escaped_.clear();
+    origins_.clear();
     forEachStmt(var->getInit(), [&](const clang::Stmt *stmt) { calls(stmt); });
   }
 
@@ -400,6 +416,7 @@ private:
   void collectAssignments() {
     assignments_.clear();
     escaped_.clear();
+    origins_.clear();
     const auto escape = [&](const clang::Expr *target, const clang::Expr *) {
       if (const clang::VarDecl *var = variableIn(target))
         escaped_.insert(var);
@@ -427,124 +444,150 @@ private:
     });
   }
 
+  // Everything an expression can be. A local variable stands for every
+  // value it is given; the answer for one is kept while its function is
+  // read.
   Origin origin(const clang::Expr *expr) {
-    visiting_.clear();
-    return originOf(expr, 0);
+    const clang::VarDecl *var = variableIn(expr);
+    if (!var)
+      return originOf(expr);
+    if (auto it = origins_.find(var); it != origins_.end())
+      return it->second;
+    Origin out = originOf(expr);
+    origins_.try_emplace(var, out);
+    return out;
   }
 
-  Origin originOf(const clang::Expr *expr, unsigned depth) {
-    const Origin other = Origin::unknown();
-    if (!expr || depth > 16)
-      return other;
-    if (expr->isNullPointerConstant(context_,
-                                    clang::Expr::NPC_ValueDependentIsNotNull))
-      return {};
-    expr = stripCasts(expr);
-    if (const auto *text = llvm::dyn_cast<clang::StringLiteral>(expr)) {
-      Origin out;
-      out.percent =
-          text->getCharByteWidth() == 1 && hasConversion(text->getString());
-      return out;
+  Origin originOf(const clang::Expr *root) {
+    Origin out;
+    llvm::SmallVector<const clang::Expr *, 8> work{root};
+    llvm::SmallPtrSet<const clang::VarDecl *, 8> followed;
+    while (!work.empty()) {
+      const clang::Expr *expr = work.pop_back_val();
+      if (expr->isNullPointerConstant(
+              context_, clang::Expr::NPC_ValueDependentIsNotNull))
+        continue;
+      expr = stripCasts(expr);
+      if (const auto *text = llvm::dyn_cast<clang::StringLiteral>(expr)) {
+        out.percent = out.percent || (text->getCharByteWidth() == 1 &&
+                                      hasConversion(text->getString()));
+      } else if (llvm::isa<clang::PredefinedExpr>(expr)) {
+        // __func__
+      } else if (const auto *cond =
+                     llvm::dyn_cast<clang::AbstractConditionalOperator>(
+                         expr)) {
+        work.push_back(cond->getTrueExpr());
+        work.push_back(cond->getFalseExpr());
+      } else if (const auto *op =
+                     llvm::dyn_cast<clang::BinaryOperator>(expr)) {
+        if (op->getOpcode() == clang::BO_Comma ||
+            op->getOpcode() == clang::BO_Assign)
+          work.push_back(op->getRHS());
+        else if (op->isAdditiveOp())
+          work.push_back(op->getLHS()->getType()->isPointerType()
+                             ? op->getLHS()
+                             : op->getRHS());
+        else
+          out.other = true;
+      } else if (const auto *call = llvm::dyn_cast<clang::CallExpr>(expr)) {
+        result(call, out, work);
+      } else if (const auto *ref = llvm::dyn_cast<clang::DeclRefExpr>(expr)) {
+        const auto *var = llvm::dyn_cast<clang::VarDecl>(ref->getDecl());
+        if (!var)
+          out.other = true;
+        else if (followed.insert(var).second) // p = p + 1: no new source
+          variable(var, out, work);
+      } else if (llvm::isa<clang::MemberExpr, clang::ArraySubscriptExpr>(
+                     expr)) {
+        out.add(originOfEntry(expr));
+      } else {
+        out.other = true;
+      }
     }
-    if (llvm::isa<clang::PredefinedExpr>(expr))
-      return {};
-    if (const auto *cond =
-            llvm::dyn_cast<clang::AbstractConditionalOperator>(expr)) {
-      Origin out = originOf(cond->getTrueExpr(), depth + 1);
-      out.add(originOf(cond->getFalseExpr(), depth + 1));
-      return out;
+    return out;
+  }
+
+  void result(const clang::CallExpr *call, Origin &out,
+              llvm::SmallVectorImpl<const clang::Expr *> &work) {
+    const clang::FunctionDecl *callee = calleeOf(call);
+    if (!callee) {
+      out.other = true;
+      return;
     }
-    if (const auto *op = llvm::dyn_cast<clang::BinaryOperator>(expr)) {
-      if (op->getOpcode() == clang::BO_Comma ||
-          op->getOpcode() == clang::BO_Assign)
-        return originOf(op->getRHS(), depth + 1);
-      if (op->isAdditiveOp())
-        return originOf(op->getLHS()->getType()->isPointerType()
-                            ? op->getLHS()
-                            : op->getRHS(),
-                        depth + 1);
-      return other;
-    }
-    if (const auto *call = llvm::dyn_cast<clang::CallExpr>(expr)) {
-      const clang::FunctionDecl *callee = calleeOf(call);
-      if (!callee)
-        return other;
-      if (auto idx = translatedArgument(callee); idx && *idx < call->getNumArgs())
-        return originOf(call->getArg(*idx), depth + 1);
-      if (returnsFixedText(callee))
-        return {};
-      if (names_.inSystemHeader(callee->getLocation()) ||
-          !isCharPointer(callee->getReturnType()))
-        return other;
-      Origin out;
+    const auto translated = translatedArguments(callee);
+    if (!translated.empty()) {
+      for (unsigned idx : translated) {
+        if (idx < call->getNumArgs())
+          work.push_back(call->getArg(idx));
+        else
+          out.other = true;
+      }
+    } else if (returnsFixedText(callee)) {
+      return;
+    } else if (names_.inSystemHeader(callee->getLocation()) ||
+               !isCharPointer(callee->getReturnType())) {
+      out.other = true;
+    } else {
       out.functions.insert(callee);
-      return out;
     }
-    if (const auto *ref = llvm::dyn_cast<clang::DeclRefExpr>(expr)) {
-      const auto *var = llvm::dyn_cast<clang::VarDecl>(ref->getDecl());
-      return var ? originOfVariable(var, depth) : other;
-    }
-    if (llvm::isa<clang::MemberExpr, clang::ArraySubscriptExpr>(expr))
-      return originOfEntry(expr, depth);
-    return other;
   }
 
-  Origin originOfVariable(const clang::VarDecl *var, unsigned depth) {
-    const Origin other = Origin::unknown();
-    if (escaped_.contains(var))
-      return other;
-    if (const auto *param = llvm::dyn_cast<clang::ParmVarDecl>(var)) {
-      if (!fn_ || param->getDeclContext() != fn_)
-        return other;
-      // The parameter's own value, and what the function may put in it.
-      Origin out;
-      out.params.insert(param->getFunctionScopeIndex());
-      out.add(assigned(param, depth));
-      return out;
+  void variable(const clang::VarDecl *var, Origin &out,
+                llvm::SmallVectorImpl<const clang::Expr *> &work) {
+    const auto *param = llvm::dyn_cast<clang::ParmVarDecl>(var);
+    if (escaped_.contains(var) ||
+        (param && (!fn_ || param->getDeclContext() != fn_))) {
+      out.other = true;
+      return;
     }
-    if (var->getType()->isArrayType() || var->getType().isConstQualified()) {
+    if (!param &&
+        (var->getType()->isArrayType() || var->getType().isConstQualified())) {
       // char text[] = "..." may be written to; const char text[] may not.
       const clang::VarDecl *definition = nullptr;
       const clang::Expr *init = var->getAnyInitializer(definition);
-      const bool fixed =
-          var->getType().isConstQualified() ||
-          context_.getBaseElementType(var->getType()).isConstQualified();
-      return init && fixed ? originOf(init, depth + 1) : other;
+      if (init && (var->getType().isConstQualified() ||
+                   context_.getBaseElementType(var->getType())
+                       .isConstQualified()))
+        work.push_back(init);
+      else
+        out.other = true;
+      return;
     }
-    if (fn_ && var->isLocalVarDecl() && !var->isStaticLocal() &&
-        var->getDeclContext() == fn_ && assignments_.count(var))
-      return assigned(var, depth);
-    return other;
-  }
-
-  Origin assigned(const clang::VarDecl *var, unsigned depth) {
-    Origin out;
-    if (!visiting_.insert(var).second)
-      return out; // p = p + 1: no new source
-    auto it = assignments_.find(var);
+    // A parameter's own value, and what the function may put in it.
+    const auto it = assignments_.find(var);
+    if (param)
+      out.params.insert(param->getFunctionScopeIndex());
+    else if (!fn_ || !var->isLocalVarDecl() || var->isStaticLocal() ||
+             var->getDeclContext() != fn_ || it == assignments_.end())
+      out.other = true;
     if (it != assignments_.end())
-      for (const clang::Expr *value : it->second)
-        out.add(originOf(value, depth + 1));
-    visiting_.erase(var);
-    return out;
+      work.append(it->second.begin(), it->second.end());
   }
 
   // An entry of a global table, names[i] or table[i].text: any text the
   // table's initializer holds, unless this TU writes to the table.
-  Origin originOfEntry(const clang::Expr *expr, unsigned depth) {
-    const Origin other = Origin::unknown();
+  Origin originOfEntry(const clang::Expr *expr) {
     const clang::VarDecl *var = tableOf(expr);
     if (!var || (!expr->getType().isConstQualified() &&
                  (writtenTables_.contains(var->getCanonicalDecl()) ||
                   expr->getType()->isArrayType())))
-      return other;
+      return Origin::unknown();
+    auto [it, added] = tables_.try_emplace(var->getCanonicalDecl());
+    if (!added)
+      return it->second;
+    const Origin out = originOfTable(var);
+    tables_[var->getCanonicalDecl()] = out;
+    return out;
+  }
+
+  Origin originOfTable(const clang::VarDecl *var) {
     const clang::VarDecl *definition = nullptr;
     const clang::Expr *init = var->getAnyInitializer(definition);
     const auto *list =
         init ? llvm::dyn_cast<clang::InitListExpr>(init->IgnoreImplicit())
              : nullptr;
     if (!list)
-      return other;
+      return Origin::unknown();
     Origin out;
     llvm::SmallVector<const clang::InitListExpr *, 8> lists{list};
     while (!lists.empty()) {
@@ -557,9 +600,9 @@ private:
           lists.push_back(inner);
         else if (isCharPointer(entry->getType()) ||
                  llvm::isa<clang::StringLiteral>(value))
-          out.add(originOf(entry, depth + 1));
+          out.add(originOf(entry));
         else if (entry->getType()->isRecordType())
-          return other; // built by a constructor or copied
+          return Origin::unknown(); // built by a constructor or copied
       }
     }
     return out;
@@ -681,7 +724,8 @@ private:
   const clang::FunctionDecl *fn_ = nullptr;
   Assignments assignments_;
   llvm::DenseSet<const clang::VarDecl *> escaped_;
-  llvm::DenseSet<const clang::VarDecl *> visiting_;
+  llvm::DenseMap<const clang::VarDecl *, Origin> origins_; // of locals
+  llvm::DenseMap<const clang::VarDecl *, Origin> tables_;
   llvm::DenseSet<const clang::VarDecl *> writtenTables_;
   llvm::StringSet<> visited_;
   llvm::StringSet<> literals_;
@@ -704,11 +748,14 @@ struct CallFact {
   llvm::StringRef scope;
   llvm::StringRef site;
   llvm::StringRef text;
+  // `other` only because no TU showed what one of `functions` returns.
+  bool unseen = false;
 };
 
 class Analysis {
 public:
-  explicit Analysis(const FactCheckInput &input) {
+  explicit Analysis(const FactCheckInput &input)
+      : complete_(input.coverageComplete) {
     for (const CheckFacts *facts : input.tus)
       read(facts->bytes);
   }
@@ -719,7 +766,10 @@ public:
     inferWrappers();
     for (const CallFact &call : calls_)
       if (call.passed == 0 && slots_[call.callee].wrapper)
-        report(call, diagnostics);
+        judge(call);
+    for (auto &[identity, verdict] : verdicts_)
+      if (verdict.rank != Harmless)
+        diagnostics.push_back(std::move(verdict.diag));
   }
 
 private:
@@ -838,6 +888,7 @@ private:
 
   // Replaces the functions a call's text comes from by what they return. A
   // virtual function returns what any of its overriders does.
+  // One nobody indexed may return anything.
   void settleReturns() {
     std::map<llvm::StringRef, bool> results; // of an overridden method
     for (const auto &[method, base] : overrides_)
@@ -845,17 +896,19 @@ private:
         auto [at, added] = results.try_emplace(base, it->second);
         at->second = at->second && it->second;
       }
-    const auto returnsLiteral = [&](llvm::StringRef fn) {
-      auto own = returnsLiteral_.find(fn);
-      auto overriders = results.find(fn);
-      const bool known =
-          own != returnsLiteral_.end() || overriders != results.end();
-      return known && (own == returnsLiteral_.end() || own->second) &&
-             (overriders == results.end() || overriders->second);
-    };
     for (CallFact &call : calls_) {
-      if (!llvm::all_of(call.functions, returnsLiteral))
-        call.other = true;
+      bool unseen = false;
+      for (llvm::StringRef fn : call.functions) {
+        auto own = returnsLiteral_.find(fn);
+        auto overriders = results.find(fn);
+        if (own == returnsLiteral_.end() && overriders == results.end())
+          unseen = true;
+        else if ((own != returnsLiteral_.end() && !own->second) ||
+                 (overriders != results.end() && !overriders->second))
+          call.other = true;
+      }
+      call.unseen = unseen && !call.other;
+      call.other = call.other || unseen;
       if (!call.other && call.params.empty()) {
         Slot &s = slots_[call.callee];
         s.literalText = true;
@@ -917,49 +970,72 @@ private:
         if (visited.insert(slot).second)
           work.push_back(slot);
     };
+    const auto better = [&](const CallFact &call) {
+      return !out.text || std::tie(call.unseen, call.site) <
+                              std::tie(out.text->unseen, out.text->site);
+    };
     while (!work.empty()) {
       const Slot &s = slots_[work.pop_back_val()];
       follow(s.overrides);
       out.literal = out.literal || s.literalText;
-      out.percent = out.percent || s.literalPercent;
+      // The formats a wrapper is given belong with their arguments: a '%'
+      // is expected, and a call without arguments is itself judged.
+      out.percent = out.percent || (s.literalPercent && !s.wrapper);
       for (uint32_t id : s.calls) {
         const CallFact &call = calls_[id];
-        if (call.other && (!out.text || call.site < out.text->site))
+        if (call.other && !(s.wrapper && call.passed == 0) && better(call))
           out.text = &call;
-        out.percent = out.percent || call.percent;
+        out.percent = out.percent || (call.percent && !s.wrapper);
         follow(call.params);
       }
     }
     return out;
   }
 
-  void report(const CallFact &call, std::vector<Diagnostic> &diagnostics) {
+  // A header's static function has a copy in every TU, and each copy its
+  // own callers: the worst of them is reported, and a copy nothing calls
+  // says nothing beside one with harmless callers.
+  enum Rank { Uncalled, Harmless, Unproven, Wrong };
+  struct Verdict {
+    Rank rank = Uncalled;
     Diagnostic diag;
+  };
+
+  void judge(const CallFact &call) {
+    Verdict verdict;
     std::string why;
-    if (!call.other) {
-      // The caller hands its own parameter on. When it takes an argument
-      // list itself, its callers' formats are its callers' business.
-      llvm::SmallVector<uint32_t, 1> params;
-      for (uint32_t param : call.params)
-        if (!slots_[param].wrapper)
-          params.push_back(param);
-      if (params.empty())
-        return;
-      const Incoming from = incoming(params);
+    const auto unproven = [&](const CallFact &from) {
+      return from.unseen && !complete_;
+    };
+    if (call.other) {
+      verdict.rank = unproven(call) ? Unproven : Wrong;
+    } else {
+      // The caller hands its own parameter on.
+      const Incoming from = incoming(call.params);
       why = " " + quoted(call.text) + " is a parameter of " +
             call.callerName.str();
-      if (from.text)
+      if (from.text) {
         why += ", and " + from.text->callerName.str() + " passes it " +
                quoted(from.text->text) + " at " + from.text->site.str() + ".";
-      else if (from.percent)
+        verdict.rank = unproven(*from.text) ? Unproven : Wrong;
+      } else if (llvm::all_of(call.params, [&](uint32_t param) {
+                   return slots_[param].wrapper;
+                 })) {
+        return;
+      } else if (from.percent) {
         why += ", and a caller passes it a literal that holds a '%'.";
-      else if (from.literal)
-        return; // every caller passes plain literal text
-      else {
+        verdict.rank = Wrong;
+      } else if (from.literal) {
+        verdict.rank = Harmless; // every caller passes plain literal text
+      } else {
         why += ", which nothing indexed calls.";
-        diag.note = true;
       }
     }
+    if (verdict.rank == Unproven)
+      why += " Not proven: a translation unit failed to parse, and may "
+             "define the function that returns the text.";
+    Diagnostic &diag = verdict.diag;
+    diag.note = verdict.rank != Wrong;
     diag.callLocation = call.site.str();
     diag.message =
         "Text that is not a literal is used as a format string: " +
@@ -973,17 +1049,23 @@ private:
         call.calleeName.str() + " with __attribute__((format)).";
     diag.entities = {call.calleeName.str(), call.text.str()};
     diag.scope = call.scope.str();
-    diagnostics.push_back(std::move(diag));
+    Verdict &kept = verdicts_[call.site.str() + "|" + call.calleeName.str() +
+                              "|" + call.text.str()];
+    if (kept.diag.message.empty() || verdict.rank > kept.rank ||
+        (verdict.rank == kept.rank && diag.message < kept.diag.message))
+      kept = std::move(verdict);
   }
 
   static std::string quoted(llvm::StringRef text) {
     return "'" + text.str() + "'";
   }
 
+  bool complete_;
   std::vector<Slot> slots_;
   llvm::StringMap<uint32_t> slotOf_;
   std::vector<CallFact> calls_;
   llvm::StringSet<> seen_;
+  std::map<std::string, Verdict> verdicts_;
   llvm::StringMap<bool> returnsLiteral_;
   std::vector<std::pair<llvm::StringRef, llvm::StringRef>> overrides_;
 };

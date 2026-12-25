@@ -1,6 +1,6 @@
 # inferred-format-string
 
-**Default:** off · **Severity:** warning, note when no caller is known ·
+**Default:** off · **Severity:** warning, note when not proven ·
 **Groups:** none
 
 Reports text that is not a literal passed as the format of a printf-style
@@ -71,9 +71,13 @@ defaults are not written. Literal text is
   relatives;
 - a `gettext`-style translation of literal text.
 
-When the format is the caller's own parameter and the caller takes no
-arguments itself (`void report(const char *m) { set_error(1, m); }`),
-its callers decide, those of a method it overrides included:
+A function whose definition no TU holds may return anything. When a TU
+failed to parse, it may have held the definition, and the finding is a
+note.
+
+When the format is the caller's own parameter
+(`void report(const char *m) { set_error(1, m); }`), its callers decide,
+those of a method it overrides included:
 
 | Its callers pass | Result |
 |---|---|
@@ -81,6 +85,14 @@ its callers decide, those of a method it overrides included:
 | only literals, one with a `%` | a warning at the inner call |
 | only literals without a `%` | nothing |
 | (none is indexed) | a note |
+
+When that caller is itself a wrapper, as in
+`if (brief) log(format); else log(format, n);`, only text passed to it
+with arguments and that is not a literal counts: a `%` in a literal is
+expected there, and a call without arguments is reported on its own.
+
+A `static` function in a header is a separate function in each TU that
+includes it. The worst of the copies is reported, once.
 
 ## Limits
 

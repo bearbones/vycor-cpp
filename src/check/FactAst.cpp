@@ -39,8 +39,16 @@ llvm::StringRef FactNames::key(const clang::Decl *decl) {
   if (named && !named->isExternallyVisible()) {
     const clang::FileID file =
         sm_.getFileID(sm_.getExpansionLoc(decl->getLocation()));
-    if (auto entry = sm_.getFileEntryRefForID(file))
-      text += "@" + absoluteFileName(sm_, entry->getName());
+    const auto add = [&](clang::FileID id) {
+      if (auto entry = sm_.getFileEntryRefForID(id))
+        text += "@" + absoluteFileName(sm_, entry->getName());
+    };
+    add(file);
+    // Each TU has its own copy of a static function a header defines, and
+    // macros can make them differ. A type is the same in all of them.
+    if (file != sm_.getMainFileID() && !llvm::isa<clang::TypeDecl>(decl) &&
+        !llvm::isa<clang::FieldDecl>(decl))
+      add(sm_.getMainFileID());
   }
   it->second = llvm::StringRef(text).copy(text_);
   return it->second;
@@ -94,8 +102,15 @@ public:
   }
   bool VisitLambdaExpr(clang::LambdaExpr *lambda) {
     const clang::CXXMethodDecl *op = lambda->getCallOperator();
-    if (fn_ && op && op->hasBody() && !op->isDependentContext())
+    if (!fn_ || !op)
+      return true;
+    if (const auto *generic = op->getDescribedFunctionTemplate()) {
+      for (const clang::FunctionDecl *made : generic->specializations())
+        if (made->hasBody() && !made->isDependentContext())
+          fn_(made);
+    } else if (op->hasBody() && !op->isDependentContext()) {
       fn_(op);
+    }
     return true;
   }
 
@@ -168,6 +183,12 @@ void forEachStmt(const clang::Stmt *root,
       for (const clang::Expr *init : lambda->capture_inits())
         if (init)
           children.push_back(init);
+    } else if (const auto *arg =
+                   llvm::dyn_cast<clang::CXXDefaultArgExpr>(stmt)) {
+      children.push_back(arg->getExpr());
+    } else if (const auto *member =
+                   llvm::dyn_cast<clang::CXXDefaultInitExpr>(stmt)) {
+      children.push_back(member->getExpr());
     } else {
       for (const clang::Stmt *child : stmt->children())
         if (child)
@@ -180,13 +201,8 @@ void forEachStmt(const clang::Stmt *root,
 void forEachStmt(const clang::FunctionDecl *function,
                  llvm::function_ref<void(const clang::Stmt *)> fn) {
   if (const auto *ctor = llvm::dyn_cast<clang::CXXConstructorDecl>(function))
-    for (const clang::CXXCtorInitializer *init : ctor->inits()) {
-      const clang::Expr *expr = init->getInit();
-      if (const auto *member =
-              llvm::dyn_cast_or_null<clang::CXXDefaultInitExpr>(expr))
-        expr = member->getExpr();
-      forEachStmt(expr, fn);
-    }
+    for (const clang::CXXCtorInitializer *init : ctor->inits())
+      forEachStmt(init->getInit(), fn);
   forEachStmt(function->getBody(), fn);
 }
 

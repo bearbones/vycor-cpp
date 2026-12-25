@@ -41,9 +41,11 @@ public:
   explicit FactNames(clang::ASTContext &context)
       : context_(context), sm_(context.getSourceManager()) {}
 
-  // The identity a declaration has in every TU: its USR, with the file
-  // appended for an internal-linkage one (whose USR holds only the file's
-  // base name). "" when it has none. The text lives as long as this does.
+  // The identity a declaration has in every TU: its USR. The USR of an
+  // internal-linkage one holds only its file's base name: the file is
+  // appended, and for a function or variable of a header the main file, as
+  // each TU has its own. "" when it has none. The text lives as long as
+  // this does.
   llvm::StringRef key(const clang::Decl *decl);
   // "file:line:col" of the expansion location, the file absolute.
   std::string at(clang::SourceLocation loc) const;
@@ -73,7 +75,8 @@ std::string reportScope(const clang::Decl *decl);
 
 // Calls `fn` with every function body the TU holds outside system headers,
 // in source order: written functions, the instantiations of templates
-// (not the templates), and lambdas' call operators.
+// (not the templates), and lambdas' call operators. The instantiations of a
+// generic lambda come with the lambda.
 void forEachFunctionBody(
     clang::ASTContext &context,
     llvm::function_ref<void(const clang::FunctionDecl *)> fn);
@@ -85,9 +88,9 @@ void forEachGlobalInitializer(
     llvm::function_ref<void(const clang::VarDecl *)> fn);
 
 // Calls `fn` with every statement and expression of a function (its
-// constructor initializers included, and the default member initializers
-// they use) before that node's children, in
-// source order. A lambda's body is its own function and is not entered;
+// constructor initializers included) before that node's children, in
+// source order. The default arguments and default member initializers that
+// are used are entered. A lambda's body is its own function and is not;
 // its captures are. Unevaluated operands are skipped.
 void forEachStmt(const clang::FunctionDecl *function,
                  llvm::function_ref<void(const clang::Stmt *)> fn);
