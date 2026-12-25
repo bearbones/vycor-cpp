@@ -27,7 +27,6 @@
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringSet.h"
-#include "llvm/ADT/StringSwitch.h"
 
 #include <algorithm>
 #include <map>
@@ -125,11 +124,10 @@ bool hasConversion(llvm::StringRef text) {
 // Library functions whose result is fixed text.
 bool returnsFixedText(const clang::FunctionDecl *fn) {
   const clang::IdentifierInfo *id = fn->getIdentifier();
-  return id && llvm::StringSwitch<bool>(id->getName())
-                   .Cases("strerror", "strerror_r", "strerror_l", true)
-                   .Cases("strsignal", "gai_strerror", "hstrerror", true)
-                   .Cases("setlocale", "asctime", "ctime", true)
-                   .Default(false);
+  return id && isOneOf(id->getName(),
+                       {"strerror", "strerror_r", "strerror_l", "strsignal",
+                        "gai_strerror", "hstrerror", "setlocale", "asctime",
+                        "ctime"});
 }
 
 // gettext and its relatives return the translation of an argument, the
@@ -143,12 +141,16 @@ translatedArguments(const clang::FunctionDecl *fn) {
   const clang::IdentifierInfo *id = fn->getIdentifier();
   if (!out.empty() || !id)
     return out;
-  return llvm::StringSwitch<llvm::SmallVector<unsigned, 2>>(id->getName())
-      .Cases("gettext", "_", "N_", {0})
-      .Cases("dgettext", "dcgettext", {1})
-      .Case("ngettext", {0, 1})
-      .Cases("dngettext", "dcngettext", {1, 2})
-      .Default({});
+  const llvm::StringRef name = id->getName();
+  if (isOneOf(name, {"gettext", "_", "N_"}))
+    out = {0};
+  else if (isOneOf(name, {"dgettext", "dcgettext"}))
+    out = {1};
+  else if (name == "ngettext")
+    out = {0, 1};
+  else if (isOneOf(name, {"dngettext", "dcngettext"}))
+    out = {1, 2};
+  return out;
 }
 
 // The index of a function's format parameter when its declaration carries
@@ -228,8 +230,9 @@ public:
     forEachFunctionBody(context_, [&](const clang::FunctionDecl *fn) {
       function(fn);
     });
-    forEachGlobalInitializer(context_, [&](const clang::VarDecl *var) {
-      global(var);
+    forEachInitializer(context_, [&](const clang::NamedDecl *at,
+                                     const clang::Expr *init) {
+      initializer(at, init);
     });
   }
 
@@ -280,17 +283,14 @@ private:
     }
   }
 
-  // The initializer of a namespace-scope variable calls functions too.
-  void global(const clang::VarDecl *var) {
-    const llvm::StringRef key = names_.key(var);
-    if (key.empty() || !visited_.insert(key).second)
-      return;
-    at_ = var;
+  // An initializer outside every function calls functions too.
+  void initializer(const clang::NamedDecl *at, const clang::Expr *init) {
+    at_ = at;
     fn_ = nullptr;
     assignments_.clear();
     escaped_.clear();
     origins_.clear();
-    forEachStmt(var->getInit(), [&](const clang::Stmt *stmt) { calls(stmt); });
+    forEachStmt(init, [&](const clang::Stmt *stmt) { calls(stmt); });
   }
 
   void calls(const clang::Stmt *stmt) {
@@ -499,7 +499,11 @@ private:
           variable(var, out, work);
       } else if (llvm::isa<clang::MemberExpr, clang::ArraySubscriptExpr>(
                      expr)) {
-        out.add(originOfEntry(expr));
+        const clang::VarDecl *table = readableTable(expr);
+        if (!table)
+          out.other = true;
+        else if (followed.insert(table).second)
+          entries(table, out, work);
       } else {
         out.other = true;
       }
@@ -564,31 +568,47 @@ private:
       work.append(it->second.begin(), it->second.end());
   }
 
-  // An entry of a global table, names[i] or table[i].text: any text the
-  // table's initializer holds, unless this TU writes to the table.
-  Origin originOfEntry(const clang::Expr *expr) {
+  // The global table names[i] or table[i].text is an entry of, unless this
+  // TU writes to it.
+  const clang::VarDecl *readableTable(const clang::Expr *expr) const {
     const clang::VarDecl *var = tableOf(expr);
     if (!var || (!expr->getType().isConstQualified() &&
                  (writtenTables_.contains(var->getCanonicalDecl()) ||
                   expr->getType()->isArrayType())))
-      return Origin::unknown();
-    auto [it, added] = tables_.try_emplace(var->getCanonicalDecl());
-    if (!added)
-      return it->second;
-    const Origin out = originOfTable(var);
-    tables_[var->getCanonicalDecl()] = out;
-    return out;
+      return nullptr;
+    return var;
   }
 
-  Origin originOfTable(const clang::VarDecl *var) {
+  // What a table's initializer holds: the literals summed up, and the
+  // entries whose origin depends on something else. Flattened once: many
+  // calls read one table.
+  struct Table {
+    bool other = false;
+    bool percent = false;
+    std::vector<const clang::Expr *> rest;
+  };
+
+  void entries(const clang::VarDecl *var, Origin &out,
+               llvm::SmallVectorImpl<const clang::Expr *> &work) {
+    auto [it, added] = tables_.try_emplace(var->getCanonicalDecl());
+    Table &table = it->second;
+    if (added)
+      flatten(var, table);
+    out.other = out.other || table.other;
+    out.percent = out.percent || table.percent;
+    work.append(table.rest.begin(), table.rest.end());
+  }
+
+  static void flatten(const clang::VarDecl *var, Table &table) {
     const clang::VarDecl *definition = nullptr;
     const clang::Expr *init = var->getAnyInitializer(definition);
     const auto *list =
         init ? llvm::dyn_cast<clang::InitListExpr>(init->IgnoreImplicit())
              : nullptr;
-    if (!list)
-      return Origin::unknown();
-    Origin out;
+    if (!list) {
+      table.other = true;
+      return;
+    }
     llvm::SmallVector<const clang::InitListExpr *, 8> lists{list};
     while (!lists.empty()) {
       const clang::InitListExpr *next = lists.pop_back_val();
@@ -598,14 +618,15 @@ private:
         const clang::Expr *value = entry->IgnoreImplicit();
         if (const auto *inner = llvm::dyn_cast<clang::InitListExpr>(value))
           lists.push_back(inner);
-        else if (isCharPointer(entry->getType()) ||
-                 llvm::isa<clang::StringLiteral>(value))
-          out.add(originOf(entry));
+        else if (const auto *text = llvm::dyn_cast<clang::StringLiteral>(value))
+          table.percent = table.percent || (text->getCharByteWidth() == 1 &&
+                                            hasConversion(text->getString()));
+        else if (isCharPointer(entry->getType()))
+          table.rest.push_back(entry);
         else if (entry->getType()->isRecordType())
-          return Origin::unknown(); // built by a constructor or copied
+          table.other = true; // built by a constructor or copied
       }
     }
-    return out;
   }
 
   void call(const clang::FunctionDecl *callee,
@@ -718,14 +739,14 @@ private:
   clang::ASTContext &context_;
   FactNames names_;
   FactWriter &out_;
-  // What is being read: a function, or a namespace-scope variable, for
-  // which fn_ is null.
+  // What is being read: a function, or the declaration an initializer
+  // belongs to, for which fn_ is null.
   const clang::NamedDecl *at_ = nullptr;
   const clang::FunctionDecl *fn_ = nullptr;
   Assignments assignments_;
   llvm::DenseSet<const clang::VarDecl *> escaped_;
   llvm::DenseMap<const clang::VarDecl *, Origin> origins_; // of locals
-  llvm::DenseMap<const clang::VarDecl *, Origin> tables_;
+  llvm::DenseMap<const clang::VarDecl *, Table> tables_;
   llvm::DenseSet<const clang::VarDecl *> writtenTables_;
   llvm::StringSet<> visited_;
   llvm::StringSet<> literals_;
@@ -983,7 +1004,9 @@ private:
       out.percent = out.percent || (s.literalPercent && !s.wrapper);
       for (uint32_t id : s.calls) {
         const CallFact &call = calls_[id];
-        if (call.other && !(s.wrapper && call.passed == 0) && better(call))
+        if (s.wrapper && call.passed == 0)
+          continue;
+        if (call.other && better(call))
           out.text = &call;
         out.percent = out.percent || (call.percent && !s.wrapper);
         follow(call.params);
@@ -1001,34 +1024,39 @@ private:
     Diagnostic diag;
   };
 
+  // Whether the text a call passes is known not to be a literal.
+  [[nodiscard]] bool isProven(const CallFact &call) const {
+    return call.other && !(call.unseen && !complete_);
+  }
+
   void judge(const CallFact &call) {
     Verdict verdict;
     std::string why;
-    const auto unproven = [&](const CallFact &from) {
-      return from.unseen && !complete_;
-    };
-    if (call.other) {
-      verdict.rank = unproven(call) ? Unproven : Wrong;
+    if (isProven(call)) {
+      verdict.rank = Wrong;
     } else {
       // The caller hands its own parameter on.
       const Incoming from = incoming(call.params);
-      why = " " + quoted(call.text) + " is a parameter of " +
-            call.callerName.str();
-      if (from.text) {
-        why += ", and " + from.text->callerName.str() + " passes it " +
-               quoted(from.text->text) + " at " + from.text->site.str() + ".";
-        verdict.rank = unproven(*from.text) ? Unproven : Wrong;
+      const std::string handed = " " + quoted(call.text) +
+                                 " is a parameter of " + call.callerName.str();
+      if (from.text && (isProven(*from.text) || !from.percent)) {
+        why = handed + ", and " + from.text->callerName.str() +
+              " passes it " + quoted(from.text->text) + " at " +
+              from.text->site.str() + ".";
+        verdict.rank = isProven(*from.text) ? Wrong : Unproven;
+      } else if (from.percent) {
+        why = handed + ", and a caller passes it a literal that holds a '%'.";
+        verdict.rank = Wrong;
+      } else if (call.other) {
+        verdict.rank = Unproven;
       } else if (llvm::all_of(call.params, [&](uint32_t param) {
                    return slots_[param].wrapper;
                  })) {
         return;
-      } else if (from.percent) {
-        why += ", and a caller passes it a literal that holds a '%'.";
-        verdict.rank = Wrong;
       } else if (from.literal) {
         verdict.rank = Harmless; // every caller passes plain literal text
       } else {
-        why += ", which nothing indexed calls.";
+        why = handed + ", which nothing indexed calls.";
       }
     }
     if (verdict.rank == Unproven)

@@ -661,15 +661,30 @@ void f(int x) {
   defaulted();
   defaulted();
   defaulted(note(x));
+  auto outer = [](auto value) {
+    auto name = [value] { return value ? "one" : "two"; };
+    set_error(1, name());
+    auto text = [value] { return outside(value); };
+    set_error(1, text());
+  };
+  outer(x);
 }
+struct Holder { int code = (set_error(1, outside(2)), 0); };
+struct First : Holder { First() {} First(int) {} };
 )cpp"}});
-  CHECK(lines(found) == Lines{"use.cpp:3", "use.cpp:5"});
+  CHECK(lines(found) ==
+        Lines{"use.cpp:15", "use.cpp:19", "use.cpp:3", "use.cpp:5"});
+  // The scope is what holds the text, not who uses it.
+  for (const Diagnostic &d : found)
+    if (mentions(d, "'outside(1)'"))
+      CHECK(d.scope.find("defaulted") != std::string::npos);
 }
 
 TEST_CASE("inferred-format-string: a buffer is no argument list where va_list "
           "is a char pointer",
           "[check][inferred-format]") {
-  const auto found = formats({{"use.cpp", R"cpp(#include "errors.h"
+  // No header: the target has none here.
+  const FactFixture files({{"use.cpp", R"cpp(
 using va_list = __builtin_va_list;
 void make_v(char *out, const char *format, va_list list)
     __attribute__((format(printf, 2, 0)));
@@ -686,8 +701,8 @@ void f(char *out, va_list list) {
   relay(text, list);
 }
 )cpp"}},
-                             {"--target=x86_64-pc-windows-msvc"});
-  CHECK(lines(found) == Lines{"use.cpp:14"});
+                          {"--target=x86_64-pc-windows-msvc"});
+  CHECK(lines(files.run("inferred-format-string")) == Lines{"use.cpp:14"});
 }
 
 TEST_CASE("inferred-format-string: either form of a plural translation",
@@ -721,6 +736,65 @@ void f(int x) { set_error(x, name(x)); set_error(x, text(x)); }
   REQUIRE(found.size() == 2);
   for (const Diagnostic &d : found)
     CHECK(d.note == mentions(d, "'name(x)'"));
+
+  // What another witness proves stays a warning.
+  const auto proven = formats({{"use.c", R"cpp(#include "errors.h"
+const char *name(int x);
+const char *text(int x) { return outside(x); }
+static void report(const char *text) { set_error(1, text); }
+static void either(int x, const char *text) {
+  set_error(1, x ? text : name(x));
+}
+void f(int x) {
+  report("%d");
+  report(name(x));
+  either(x, text(x));
+}
+)cpp"},
+                               {"name.c", "int broken( { ;\n"}});
+  CHECK(lines(proven) == Lines{"use.c:4", "use.c:6"});
+}
+
+TEST_CASE("inferred-format-string: a call without arguments says nothing about "
+          "one with them",
+          "[check][inferred-format]") {
+  const auto found = formats({{"use.cpp", R"cpp(#include "errors.h"
+void tell(bool brief, const char *format, int n = 0) {
+  if (brief) set_error(1, format);
+  else set_error(1, format, n);
+}
+void relay(const char *text) { tell(true, text); }
+void f(int x) { relay(outside(x)); }
+)cpp"}});
+  CHECK(lines(found) == Lines{"use.cpp:6"});
+}
+
+TEST_CASE("inferred-format-string: tables that hold parameters and each other",
+          "[check][inferred-format]") {
+  std::string chain = "#include \"errors.h\"\n"
+                      "const char *const t0[] = {outside(1)};\n";
+  for (int i = 1; i < 3000; ++i)
+    chain += "const char *const t" + std::to_string(i) + "[] = {t" +
+             std::to_string(i - 1) + "[0]};\n";
+  const auto found = formats({{"chain.cpp",
+                               chain + "void c(int x) { "
+                                       "set_error(x, t2999[0]); }\n"},
+                              {"use.cpp", R"cpp(#include "errors.h"
+extern const char *const second[];
+const char *const first[] = {outside(1), second[0]};
+const char *const second[] = {first[0]};
+void other(const char *);
+void cycle(int x) { set_error(x, first[x]); set_error(x, second[x]); }
+void holds(const char *text) {
+  static const char *const table[] = {text};
+  other(table[0]);
+  auto inner = [](const char *) { set_error(1, table[0]); };
+  inner("a");
+}
+void g(int x) { holds(outside(x)); }
+)cpp"}});
+  CHECK(lines(found) ==
+        Lines{"chain.cpp:3002", "use.cpp:10", "use.cpp:6", "use.cpp:6"});
 }
 
 TEST_CASE("inferred-format-string: long chains of assignments stay cheap",

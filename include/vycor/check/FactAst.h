@@ -25,6 +25,8 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Allocator.h"
 
+#include <algorithm>
+#include <initializer_list>
 #include <string>
 
 namespace vycor {
@@ -81,21 +83,31 @@ void forEachFunctionBody(
     clang::ASTContext &context,
     llvm::function_ref<void(const clang::FunctionDecl *)> fn);
 
-// Calls `fn` with every variable outside system headers whose initializer
-// runs outside any function: at namespace scope, or a static data member.
-void forEachGlobalInitializer(
+// Calls `fn` with every expression outside system headers that no function
+// body holds, and the declaration it belongs to: the initializer of a
+// variable at namespace scope or of a static data member, a default member
+// initializer, and a default argument (which belongs to its function).
+void forEachInitializer(
     clang::ASTContext &context,
-    llvm::function_ref<void(const clang::VarDecl *)> fn);
+    llvm::function_ref<void(const clang::NamedDecl *at,
+                            const clang::Expr *init)>
+        fn);
 
 // Calls `fn` with every statement and expression of a function (its
 // constructor initializers included) before that node's children, in
-// source order. The default arguments and default member initializers that
-// are used are entered. A lambda's body is its own function and is not;
-// its captures are. Unevaluated operands are skipped.
+// source order. A lambda's body is its own function and is not entered;
+// its captures are. Default arguments and default member initializers are
+// left to forEachInitializer. Unevaluated operands are skipped.
 void forEachStmt(const clang::FunctionDecl *function,
                  llvm::function_ref<void(const clang::Stmt *)> fn);
 void forEachStmt(const clang::Stmt *root,
                  llvm::function_ref<void(const clang::Stmt *)> fn);
+
+// Whether a name is one of a few.
+inline bool isOneOf(llvm::StringRef name,
+                    std::initializer_list<llvm::StringRef> names) {
+  return std::find(names.begin(), names.end(), name) != names.end();
+}
 
 // The declared callee of a call, or nullptr (a call through a pointer).
 // Sees through a comma: a macro that records the source position first

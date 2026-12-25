@@ -66,12 +66,15 @@ std::string FactNames::at(clang::SourceLocation loc) const {
 
 namespace {
 
+using InitializerFn = llvm::function_ref<void(const clang::NamedDecl *,
+                                              const clang::Expr *)>;
+
 class BodyFinder : public clang::RecursiveASTVisitor<BodyFinder> {
 public:
   BodyFinder(const clang::SourceManager &sm,
              llvm::function_ref<void(const clang::FunctionDecl *)> fn,
-             llvm::function_ref<void(const clang::VarDecl *)> var)
-      : sm_(sm), fn_(fn), var_(var) {}
+             InitializerFn init)
+      : sm_(sm), fn_(fn), init_(init) {}
   bool shouldVisitTemplateInstantiations() const { return true; }
 
   // A subtree of a system header holds no body of the program's own,
@@ -93,11 +96,20 @@ public:
     return true;
   }
   bool VisitVarDecl(clang::VarDecl *decl) {
-    if (var_ && decl->isFileVarDecl() && decl->hasInit() &&
-        !decl->getDeclContext()->isDependentContext() &&
-        !decl->getType()->isDependentType() &&
-        !decl->getInit()->isValueDependent())
-      var_(decl);
+    if (decl->isFileVarDecl() && decl->hasInit())
+      initializer(decl, decl->getInit());
+    return true;
+  }
+  bool VisitFieldDecl(clang::FieldDecl *decl) {
+    if (decl->hasInClassInitializer())
+      initializer(decl, decl->getInClassInitializer());
+    return true;
+  }
+  bool VisitParmVarDecl(clang::ParmVarDecl *decl) {
+    const auto *fn = llvm::dyn_cast<clang::FunctionDecl>(decl->getDeclContext());
+    if (fn && decl->hasDefaultArg() && !decl->hasInheritedDefaultArg() &&
+        !decl->hasUnparsedDefaultArg() && !decl->hasUninstantiatedDefaultArg())
+      initializer(fn, decl->getDefaultArg());
     return true;
   }
   bool VisitLambdaExpr(clang::LambdaExpr *lambda) {
@@ -106,8 +118,8 @@ public:
       return true;
     if (const auto *generic = op->getDescribedFunctionTemplate()) {
       for (const clang::FunctionDecl *made : generic->specializations())
-        if (made->hasBody() && !made->isDependentContext())
-          fn_(made);
+        if (!made->isDependentContext() && made->isThisDeclarationADefinition())
+          TraverseDecl(const_cast<clang::FunctionDecl *>(made));
     } else if (op->hasBody() && !op->isDependentContext()) {
       fn_(op);
     }
@@ -115,9 +127,15 @@ public:
   }
 
 private:
+  void initializer(const clang::NamedDecl *at, const clang::Expr *init) {
+    if (init_ && init && !at->getDeclContext()->isDependentContext() &&
+        !init->isTypeDependent() && !init->isValueDependent())
+      init_(at, init);
+  }
+
   const clang::SourceManager &sm_;
   llvm::function_ref<void(const clang::FunctionDecl *)> fn_;
-  llvm::function_ref<void(const clang::VarDecl *)> var_;
+  InitializerFn init_;
 };
 
 } // namespace
@@ -129,9 +147,7 @@ void forEachFunctionBody(
       .TraverseDecl(context.getTranslationUnitDecl());
 }
 
-void forEachGlobalInitializer(
-    clang::ASTContext &context,
-    llvm::function_ref<void(const clang::VarDecl *)> fn) {
+void forEachInitializer(clang::ASTContext &context, InitializerFn fn) {
   BodyFinder(context.getSourceManager(), nullptr, fn)
       .TraverseDecl(context.getTranslationUnitDecl());
 }
@@ -183,12 +199,6 @@ void forEachStmt(const clang::Stmt *root,
       for (const clang::Expr *init : lambda->capture_inits())
         if (init)
           children.push_back(init);
-    } else if (const auto *arg =
-                   llvm::dyn_cast<clang::CXXDefaultArgExpr>(stmt)) {
-      children.push_back(arg->getExpr());
-    } else if (const auto *member =
-                   llvm::dyn_cast<clang::CXXDefaultInitExpr>(stmt)) {
-      children.push_back(member->getExpr());
     } else {
       for (const clang::Stmt *child : stmt->children())
         if (child)
