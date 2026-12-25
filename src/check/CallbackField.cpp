@@ -65,6 +65,7 @@ llvm::StringRef plainName(const clang::FunctionDecl *fn) {
 }
 
 bool leavesMemoryUncleared(llvm::StringRef name) {
+  name.consume_back("_noprof"); // what the kernel's macros of the name call
   return isOneOf(name, {"malloc", "aligned_alloc", "memalign", "kmalloc",
                         "kmalloc_node", "vmalloc", "kvmalloc"});
 }
