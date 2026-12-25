@@ -18,6 +18,9 @@
 #include "vycor/check/FactAst.h"
 #include "vycor/check/GlobalIndex.h"
 
+#include "clang/AST/ExprCXX.h"
+#include "clang/Lex/Lexer.h"
+
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringSet.h"
@@ -26,6 +29,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <tuple>
 
 namespace vycor {
 
@@ -41,18 +45,25 @@ namespace {
 //              (num index), kFresh (str allocator, str record, str recordName,
 //              str site, str scope: allocated here and returned), or kResult (str
 //              callee: what a call returned). whole: cleared, copied over, or
-//              given to code nobody can see, so any member may be set
+//              given to code nobody can see, so any member may be set. The
+//              object of a method is its parameter kThis
 //   Record   str record, num n, n * (str member, str memberName)
 //              the function-pointer members without an initializer
 //   Read     str member, num call, str fnName, str site
-//   Returns  str fn, str allocator
-//              a function whose result is another function's
+//   Returns  str fn, str allocator, num only
+//              a function whose result is another function's ("": not one's),
+//              and whether that is all it does with it
+//   Kept     num n, n * str member, num m, m * (str record, str callee,
+//            num param)
+//              what is done to objects reached through no local pointer; with
+//              no callee, any member of one may be set
 // ---------------------------------------------------------------------------
 
-enum RecordKind : uint32_t { kObject = 1, kRecord, kRead, kReturns };
+enum RecordKind : uint32_t { kObject = 1, kRecord, kRead, kReturns, kKept };
 enum OriginKind : uint32_t { kParam = 0, kFresh = 1, kResult = 2 };
 
 const char *const kUncleared = "malloc";
+constexpr uint32_t kThis = ~0u;
 
 llvm::StringRef plainName(const clang::FunctionDecl *fn) {
   const clang::IdentifierInfo *id = fn ? fn->getIdentifier() : nullptr;
@@ -85,10 +96,12 @@ public:
 
 private:
   struct Object {
-    const clang::VarDecl *var = nullptr;
+    const clang::ValueDecl *var = nullptr; // the method, for its object
     std::set<std::string> members;
     std::set<std::pair<std::string, uint32_t>> handedTo;
     bool whole = false;
+    bool escapes = false; // mentioned in a way nothing here follows
+    bool touched = false; // more than tested and returned
     bool returned = false;
     std::vector<const clang::Expr *> values; // what the variable holds
   };
@@ -99,11 +112,45 @@ private:
   }
 
   Object *objectOf(const clang::Expr *expr) {
-    const auto *ref = llvm::dyn_cast<clang::DeclRefExpr>(stripCasts(expr));
-    if (!ref)
+    expr = stripCasts(expr);
+    const auto *ref = llvm::dyn_cast<clang::DeclRefExpr>(expr);
+    if (!ref && !llvm::isa<clang::CXXThisExpr>(expr))
       return nullptr;
-    auto it = objects_.find(ref->getDecl());
+    auto it = objects_.find(ref ? ref->getDecl() : fn_);
     return it == objects_.end() ? nullptr : &it->second;
+  }
+
+  // The object a member of which an argument points into: &object->member.
+  Object *objectInto(const clang::Expr *arg) {
+    arg = stripCasts(arg);
+    if (const auto *op = llvm::dyn_cast<clang::UnaryOperator>(arg);
+        op && op->getOpcode() == clang::UO_AddrOf)
+      arg = op->getSubExpr()->IgnoreParens();
+    while (const auto *member = llvm::dyn_cast<clang::MemberExpr>(arg)) {
+      if (member->isArrow())
+        return objectOf(member->getBase());
+      arg = member->getBase()->IgnoreParens();
+    }
+    return nullptr;
+  }
+
+  static const clang::RecordDecl *recordBehind(clang::QualType pointer) {
+    const clang::RecordDecl *record =
+        pointer->getPointeeType()->getAsRecordDecl();
+    return record && record->getDefinition() ? record->getDefinition()
+                                             : record;
+  }
+
+  // Two C files can each define their own struct of one name.
+  std::string recordKey(const clang::RecordDecl *record) {
+    std::string key = names_.key(record).str();
+    const clang::SourceManager &sm = context_.getSourceManager();
+    const clang::SourceLocation loc =
+        sm.getExpansionLoc(record->getLocation());
+    if (!key.empty() && !context_.getLangOpts().CPlusPlus &&
+        sm.isWrittenInMainFile(loc))
+      key += "|" + names_.at(loc);
+    return key;
   }
 
   static bool pointsToRecord(clang::QualType type) {
@@ -117,12 +164,20 @@ private:
     handled_.clear();
     writes_.clear();
     order_.clear();
-    elsewhere_ = {};
-    made_.clear();
+    keptMembers_.clear();
+    kept_.clear();
+    returns_.clear();
+    conditions_.clear();
+    if (const auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(fn);
+        method && method->isInstance() &&
+        std::any_of(method->getParent()->field_begin(),
+                    method->getParent()->field_end(), isCallbackField))
+      track(method);
     for (const clang::ParmVarDecl *param : fn->parameters())
       if (pointsToRecord(param->getType()))
         track(param);
     forEachStmt(fn, [&](const clang::Stmt *stmt) {
+      conditions_.survey(stmt);
       if (const auto *decls = llvm::dyn_cast<clang::DeclStmt>(stmt))
         for (const clang::Decl *decl : decls->decls())
           if (const auto *var = llvm::dyn_cast<clang::VarDecl>(decl);
@@ -133,19 +188,43 @@ private:
               assign(objects_[var], var->getInit());
           }
     });
+    forEachStmt(fn, [&](const clang::Stmt *stmt) {
+      forEachWrite(stmt, [&](const clang::Expr *target, const clang::Expr *) {
+        if (const auto *member =
+                llvm::dyn_cast<clang::MemberExpr>(target->IgnoreParens());
+            member && isCallbackField(member->getMemberDecl())) {
+          writes_.insert(member);
+          set(member);
+        }
+      });
+    });
     forEachStmt(fn, [&](const clang::Stmt *stmt) { read(stmt); });
     // Every other mention of the pointer: compared, tested and followed
     // are harmless; anything else may set what this function does not.
     forEachStmt(fn, [&](const clang::Stmt *stmt) { otherUses(stmt); });
-    for (const clang::VarDecl *var : order_)
+    for (const clang::ValueDecl *var : order_)
       emit(objects_[var]);
-    // owner->ops = make(); owner->ops->close = f;
-    if (!elsewhere_.members.empty() || !elsewhere_.handedTo.empty())
-      for (const auto &from : made_)
-        result(from.getKey(), elsewhere_);
+    for (const auto &[from, only] : returns_) {
+      out_.num(kReturns);
+      out_.str(names_.key(fn_));
+      out_.str(from);
+      out_.num(only);
+    }
+    if (keptMembers_.empty() && kept_.empty())
+      return;
+    out_.num(kKept);
+    out_.num(keptMembers_.size());
+    for (const std::string &member : keptMembers_)
+      out_.str(member);
+    out_.num(kept_.size());
+    for (const auto &[record, callee, index] : kept_) {
+      out_.str(record);
+      out_.str(callee);
+      out_.num(index);
+    }
   }
 
-  void track(const clang::VarDecl *var) {
+  void track(const clang::ValueDecl *var) {
     objects_[var].var = var;
     order_.push_back(var);
   }
@@ -158,7 +237,7 @@ private:
   }
 
   void handled(const clang::Expr *expr) {
-    handled_.insert(llvm::cast<clang::DeclRefExpr>(stripCasts(expr)));
+    handled_.insert(stripCasts(expr));
   }
 
   void read(const clang::Stmt *stmt) {
@@ -168,26 +247,25 @@ private:
           assign(*object, op->getRHS());
           handled(op->getLHS());
         }
-        if (const auto *member = llvm::dyn_cast<clang::MemberExpr>(
-                op->getLHS()->IgnoreParens());
-            member && isCallbackField(member->getMemberDecl())) {
-          writes_.insert(member);
-          set(member);
-        }
         // *p = value: every member.
         if (const auto *deref = llvm::dyn_cast<clang::UnaryOperator>(
                 op->getLHS()->IgnoreParens());
-            deref && deref->getOpcode() == clang::UO_Deref)
+            deref && deref->getOpcode() == clang::UO_Deref) {
           if (Object *object = objectOf(deref->getSubExpr()))
             object->whole = true;
+          else
+            keep(deref->getSubExpr(), "", 0);
+        }
       } else if (op->isComparisonOp() || op->isLogicalOp()) {
         for (const clang::Expr *side : {op->getLHS(), op->getRHS()})
           if (objectOf(side))
             handled(side);
       }
     } else if (const auto *member = llvm::dyn_cast<clang::MemberExpr>(stmt)) {
-      if (objectOf(member->getBase()))
+      if (Object *object = objectOf(member->getBase())) {
+        object->touched = true;
         handled(member->getBase());
+      }
       if (isCallbackField(member->getMemberDecl()) &&
           !writes_.contains(member))
         fieldRead(member);
@@ -202,12 +280,9 @@ private:
     } else if (const auto *op = llvm::dyn_cast<clang::UnaryOperator>(stmt)) {
       if (op->getOpcode() == clang::UO_LNot && objectOf(op->getSubExpr()))
         handled(op->getSubExpr());
-      // &ops->close: whoever gets it may set it.
-      if (op->getOpcode() == clang::UO_AddrOf)
-        if (const auto *member = llvm::dyn_cast<clang::MemberExpr>(
-                op->getSubExpr()->IgnoreParens());
-            member && isCallbackField(member->getMemberDecl()))
-          set(member);
+    } else if (const auto *freed = llvm::dyn_cast<clang::CXXDeleteExpr>(stmt)) {
+      if (objectOf(freed->getArgument()))
+        handled(freed->getArgument());
     } else if (const auto *cond =
                    llvm::dyn_cast<clang::ConditionalOperator>(stmt)) {
       if (objectOf(cond->getCond()))
@@ -216,9 +291,30 @@ private:
   }
 
   void set(const clang::MemberExpr *member) {
-    Object *object = objectOf(member->getBase());
-    (object ? *object : elsewhere_)
-        .members.insert(names_.key(member->getMemberDecl()).str());
+    const std::string key = names_.key(member->getMemberDecl()).str();
+    if (Object *object = objectOf(member->getBase())) {
+      object->members.insert(key);
+      return;
+    }
+    // owner->ops->close = f. Not ops.close of a variable or a member that
+    // is no pointer: those are not from an allocation of their own.
+    const auto *ref =
+        llvm::dyn_cast<clang::DeclRefExpr>(member->getBase()->IgnoreParens());
+    if (member->isArrow() ||
+        (ref && ref->getDecl()->getType()->isReferenceType()))
+      keptMembers_.insert(key);
+  }
+
+  // Something is done to an object that no local pointer names.
+  void keep(const clang::Expr *pointer, llvm::StringRef callee,
+            uint32_t index) {
+    pointer = stripCasts(pointer);
+    if (llvm::isa<clang::UnaryOperator>(pointer) ||
+        !pointsToRecord(pointer->getType()))
+      return; // &variable
+    if (const std::string key = recordKey(recordBehind(pointer->getType()));
+        !key.empty())
+      kept_.insert({key, callee.str(), index});
   }
 
   void returned(const clang::Expr *value) {
@@ -227,26 +323,53 @@ private:
       handled(value);
       return;
     }
+    const clang::QualType type = fn_->getReturnType();
+    const clang::Expr *whole = value;
+    value = stripCasts(value);
+    if (!(pointsToRecord(type) || type->isVoidPointerType()) ||
+        value->isNullPointerConstant(
+            context_, clang::Expr::NPC_ValueDependentIsNotNull))
+      return;
+    if (const auto *pick = llvm::dyn_cast<clang::ConditionalOperator>(value)) {
+      returned(pick->getTrueExpr());
+      returned(pick->getFalseExpr());
+      return;
+    }
     // return allocate(size): the function is an allocator if that is.
-    const auto *call = llvm::dyn_cast<clang::CallExpr>(stripCasts(value));
-    const clang::FunctionDecl *callee = call ? calleeOf(call) : nullptr;
-    if (!callee || !fn_->getReturnType()->isPointerType())
-      return;
-    const std::string from = allocator(callee);
-    if (from.empty())
-      return;
-    out_.num(kReturns);
-    out_.str(names_.key(fn_));
-    out_.str(from);
+    returns_.insert({sourceOf(whole), true});
   }
 
   // The name a call's callee has in the facts, "" when it cannot allocate.
-  std::string allocator(const clang::FunctionDecl *callee) {
-    if (leavesMemoryUncleared(plainName(callee)))
-      return kUncleared;
+  std::string allocator(const clang::CallExpr *call,
+                        const clang::FunctionDecl *callee) {
+    const llvm::StringRef name = plainName(callee);
+    if (leavesMemoryUncleared(name))
+      return name.contains("kmalloc") || name.contains("kvmalloc")
+                 ? (mayClear(call) ? "" : kUncleared)
+                 : kUncleared;
     if (names_.inSystemHeader(callee->getLocation()))
       return {};
     return names_.key(callee).str();
+  }
+
+  // Whether the flags of a kernel allocation have __GFP_ZERO, or are the
+  // caller's.
+  bool mayClear(const clang::CallExpr *call) const {
+    const clang::SourceManager &sm = context_.getSourceManager();
+    bool clears = false;
+    for (unsigned i = 1; i < call->getNumArgs(); ++i)
+      forEachStmt(call->getArg(i), [&](const clang::Stmt *inner) {
+        if (const auto *ref = llvm::dyn_cast<clang::DeclRefExpr>(inner))
+          clears = clears || llvm::isa<clang::ParmVarDecl>(ref->getDecl()) ||
+                   ref->getDecl()->getNameAsString().find("ZERO") !=
+                       std::string::npos;
+        for (clang::SourceLocation loc = inner->getBeginLoc();
+             loc.isMacroID() && !clears; loc = sm.getImmediateMacroCallerLoc(loc))
+          clears = clang::Lexer::getImmediateMacroName(loc, sm,
+                                                       context_.getLangOpts())
+                       .contains("ZERO");
+      });
+    return clears;
   }
 
   void readCall(const clang::CallExpr *call) {
@@ -254,8 +377,22 @@ private:
     const llvm::StringRef name = plainName(callee);
     const bool frees = isOneOf(name, {"free", "kfree", "vfree", "kvfree"});
     const llvm::StringRef key = callee ? names_.key(callee) : "";
-    if (!key.empty() && pointsToRecord(call->getType()))
-      made_.insert(key);
+    const bool unseen =
+        key.empty() || names_.inSystemHeader(callee->getLocation());
+    // object->init()
+    if (const auto *member = llvm::dyn_cast<clang::CXXMemberCallExpr>(call))
+      if (const auto *named = llvm::dyn_cast<clang::MemberExpr>(
+              member->getCallee()->IgnoreParens());
+          named && named->isArrow() && !key.empty()) {
+        if (Object *object = objectOf(named->getBase())) {
+          if (unseen || isDispatched(call))
+            object->whole = true;
+          else
+            object->handedTo.emplace(key.str(), kThis);
+        } else {
+          keep(named->getBase(), isDispatched(call) ? "" : key, kThis);
+        }
+      }
     const llvm::ArrayRef<const clang::Expr *> args =
         callee ? argumentsOf(call, callee)
                : llvm::ArrayRef<const clang::Expr *>(call->getArgs(),
@@ -263,16 +400,20 @@ private:
     for (unsigned i = 0; i < args.size(); ++i) {
       Object *object = objectOf(args[i]);
       if (!object) {
+        // memset(&object->first, 0, ...) goes on to the members after it.
+        if (Object *into = objectInto(args[i]);
+            into && (unseen || isOneOf(name, {"memset", "memcpy", "memmove"})))
+          into->whole = true;
         // init(owner->ops)
-        if (!key.empty() && pointsToRecord(args[i]->getType()))
-          elsewhere_.handedTo.emplace(key.str(), i);
+        if (!key.empty() && !frees)
+          keep(args[i], unseen ? "" : key, i);
         continue;
       }
       handled(args[i]);
       if (frees)
         continue;
-      if (key.empty() || names_.inSystemHeader(callee->getLocation()) ||
-          i >= callee->getNumParams() || isDispatched(call) ||
+      object->touched = true;
+      if (unseen || i >= callee->getNumParams() || isDispatched(call) ||
           !callee->getParamDecl(i)->getType()->isPointerType())
         object->whole = true;
       else
@@ -281,18 +422,40 @@ private:
   }
 
   void otherUses(const clang::Stmt *stmt) {
-    const auto *ref = llvm::dyn_cast<clang::DeclRefExpr>(stmt);
-    if (!ref || handled_.contains(ref))
+    const auto *expr = llvm::dyn_cast<clang::Expr>(stmt);
+    if (!expr || handled_.contains(expr) ||
+        !llvm::isa<clang::DeclRefExpr, clang::CXXThisExpr>(expr))
       return;
-    auto it = objects_.find(ref->getDecl());
-    if (it != objects_.end())
-      it->second.whole = true;
+    if (Object *object = objectOf(expr))
+      object->escapes = true;
+  }
+
+  // Whether another member says if this one is there to be read.
+  bool guarded(const clang::MemberExpr *member) const {
+    bool other = false;
+    const auto look = [&](const clang::Expr *condition) {
+      if (!condition)
+        other = true;
+      else
+        forEachStmt(condition, [&](const clang::Stmt *inner) {
+          const auto *read = llvm::dyn_cast<clang::MemberExpr>(inner);
+          other = other || (read && !isCallbackField(read->getMemberDecl()) &&
+                            llvm::isa<clang::FieldDecl>(read->getMemberDecl()));
+        });
+    };
+    conditions_.around(member, look);
+    for (const auto &[condition, at] : conditions_.tests())
+      if (context_.getSourceManager().isBeforeInTranslationUnit(
+              at, member->getBeginLoc()))
+        look(condition);
+    return other;
   }
 
   void fieldRead(const clang::MemberExpr *member) {
     const llvm::StringRef key = names_.key(member->getMemberDecl());
-    if (key.empty() || !reads_.insert(key).second)
+    if (key.empty() || reads_.contains(key) || guarded(member))
       return;
+    reads_.insert(key);
     out_.num(kRead);
     out_.str(key);
     out_.str(fn_->getQualifiedNameAsString());
@@ -301,7 +464,7 @@ private:
 
   void record(const clang::RecordDecl *decl) {
     decl = decl->getDefinition();
-    const llvm::StringRef key = names_.key(decl);
+    const std::string key = recordKey(decl);
     if (key.empty() || !records_.insert(key).second)
       return;
     std::vector<const clang::FieldDecl *> members;
@@ -319,44 +482,42 @@ private:
 
   void emit(const Object &object) {
     const auto *param = llvm::dyn_cast<clang::ParmVarDecl>(object.var);
-    std::string from;
     // A parameter nothing is set through is recorded too: a function no
     // fact describes has no body here, and may set anything.
-    if (!param) {
-      if (object.values.size() != 1) {
-        for (const clang::Expr *value : object.values)
-          if (const std::string one = sourceOf(value);
-              !one.empty() && one != kUncleared)
-            result(one, object);
-        return;
-      }
-      from = sourceOf(object.values.front());
-      if (from.empty())
-        return;
+    if (param || object.var == fn_) {
+      if (object.returned)
+        returns_.insert({std::string(), true});
+      header(kParam);
+      out_.num(param ? param->getFunctionScopeIndex() : kThis);
+      body(object, object.whole || object.escapes);
+      return;
     }
+    std::string from;
+    for (const clang::Expr *value : object.values) {
+      from = sourceOf(value);
+      if (object.returned)
+        returns_.insert({from, !object.touched && !object.escapes});
+      if (!from.empty() && from != kUncleared)
+        result(from, object);
+    }
+    if (object.values.size() != 1 || from.empty())
+      return;
     const clang::QualType type =
         object.var->getType()->getAs<clang::PointerType>()->getPointeeType();
     const clang::RecordDecl *decl = type->getAsRecordDecl();
-    if (param) {
-      header(kParam);
-      out_.num(param->getFunctionScopeIndex());
-      body(object);
-      return;
-    }
-    if (from != kUncleared)
-      result(from, object);
     if (!object.returned || !decl->getDefinition() ||
-        decl->isDependentContext())
+        decl->isDependentContext() || decl->isUnion())
       return;
+    decl = decl->getDefinition();
     record(decl);
     header(kFresh);
     out_.str(from);
-    out_.str(names_.key(decl));
+    out_.str(recordKey(decl));
     out_.str(type.getUnqualifiedType().getAsString(
         context_.getPrintingPolicy()));
     out_.str(names_.at(object.values.front()->getExprLoc()));
     out_.str(reportScope(fn_));
-    body(object);
+    body(object, object.whole || object.escapes);
   }
 
   void header(uint32_t origin) {
@@ -366,8 +527,8 @@ private:
     out_.num(origin);
   }
 
-  void body(const Object &object) {
-    out_.num(object.whole);
+  void body(const Object &object, bool whole) {
+    out_.num(whole);
     out_.num(object.members.size());
     for (const std::string &member : object.members)
       out_.str(member);
@@ -378,16 +539,35 @@ private:
     }
   }
 
-  // What this function does to an object `from` returned.
+  // What this function does to an object `from` returned. One it stores
+  // keeps what it has.
   void result(llvm::StringRef from, const Object &object) {
     header(kResult);
     out_.str(from);
-    body(object);
+    body(object, object.whole);
   }
 
   // The allocator an object comes from: kUncleared, or a function's key.
   std::string sourceOf(const clang::Expr *value) {
+    const clang::Expr *whole = value;
     value = stripCasts(value);
+    // ({ void *result; ... result = allocate(size); result; })
+    if (const clang::VarDecl *var = variableIn(value)) {
+      std::set<std::string> from;
+      bool inside = false;
+      forEachStmt(whole, [&](const clang::Stmt *stmt) {
+        if (const auto *decls = llvm::dyn_cast<clang::DeclStmt>(stmt))
+          for (const clang::Decl *decl : decls->decls())
+            inside = inside || decl == var;
+        const auto *op = llvm::dyn_cast<clang::BinaryOperator>(stmt);
+        if (op && op->getOpcode() == clang::BO_Assign &&
+            variableIn(op->getLHS()) == var)
+          from.insert(sourceOf(op->getRHS()));
+      });
+      if (inside && var->hasInit())
+        from.insert(sourceOf(var->getInit()));
+      return inside && from.size() == 1 ? *from.begin() : std::string();
+    }
     if (const auto *made = llvm::dyn_cast<clang::CXXNewExpr>(value)) {
       // new T for a T without a constructor that does something leaves the
       // memory as it was; new T() and new T{} clear it.
@@ -402,7 +582,7 @@ private:
     }
     const auto *call = llvm::dyn_cast<clang::CallExpr>(value);
     const clang::FunctionDecl *callee = call ? calleeOf(call) : nullptr;
-    return callee ? allocator(callee) : std::string();
+    return callee ? allocator(call, callee) : std::string();
   }
 
   clang::ASTContext &context_;
@@ -410,12 +590,13 @@ private:
   FactWriter &out_;
   const clang::FunctionDecl *fn_ = nullptr;
   llvm::DenseMap<const clang::ValueDecl *, Object> objects_;
-  std::vector<const clang::VarDecl *> order_;
-  // What is done to objects no local pointer names, and the functions whose
-  // results those may be.
-  Object elsewhere_;
-  llvm::StringSet<> made_;
-  llvm::DenseSet<const clang::DeclRefExpr *> handled_;
+  std::vector<const clang::ValueDecl *> order_;
+  // What is done to objects no local pointer names.
+  std::set<std::string> keptMembers_;
+  std::set<std::tuple<std::string, std::string, uint32_t>> kept_;
+  std::set<std::pair<std::string, bool>> returns_;
+  Conditions conditions_;
+  llvm::DenseSet<const clang::Expr *> handled_;
   llvm::DenseSet<const clang::MemberExpr *> writes_;
   llvm::StringSet<> functions_;
   llvm::StringSet<> records_;
@@ -459,15 +640,20 @@ public:
   void run(std::vector<Diagnostic> &diagnostics) {
     settleAllocators();
     settleSettings();
-    // The members each factory leaves unset, and how many set each.
+    settleKept();
+    // One function has a fact in every TU that includes its header.
+    std::map<std::pair<llvm::StringRef, llvm::StringRef>,
+             std::vector<const Factory *>>
+        factories;
+    for (const Factory &factory : factories_)
+      if (allocators_.count(factory.allocator.str()))
+        factories[{factory.site, factory.record}].push_back(&factory);
+    // The members each leaves unset, and how many set each.
     std::map<llvm::StringRef, std::pair<unsigned, unsigned>> peers;
-    std::vector<std::vector<Member>> unset(factories_.size());
-    for (size_t i = 0; i < factories_.size(); ++i) {
-      const Factory &factory = factories_[i];
-      if (!allocators_.count(factory.allocator.str()))
-        continue;
-      const Setting set = everythingSet(factory);
-      auto members = records_.find(factory.record);
+    std::vector<std::pair<const Factory *, Member>> unset;
+    for (const auto &[at, copies] : factories) {
+      const Setting set = everythingSet(copies);
+      auto members = records_.find(at.second);
       if (set.whole || members == records_.end())
         continue;
       for (const Member &member : members->second) {
@@ -476,17 +662,17 @@ public:
         if (set.members.count(member.key))
           ++setters;
         else
-          unset[i].push_back(member);
+          unset.push_back({copies.front(), member});
       }
     }
-    for (size_t i = 0; i < factories_.size(); ++i)
-      for (const Member &member : unset[i]) {
-        const auto reader = reads_.find(member.key);
-        if (reader == reads_.end())
-          continue;
-        report(factories_[i], member, reader->second, peers[member.key],
-               diagnostics);
-      }
+    for (const auto &[factory, member] : unset) {
+      const auto reader = reads_.find(member.key);
+      if (reader == reads_.end() || kept_.members.count(member.key) ||
+          keptWhole_.count(factory->record))
+        continue;
+      report(*factory, member, reader->second, peers[member.key],
+             diagnostics);
+    }
   }
 
 private:
@@ -565,8 +751,25 @@ private:
       case kReturns: {
         const llvm::StringRef fn = in.str();
         const llvm::StringRef from = in.str();
+        const bool only = in.num() != 0;
         if (in.ok())
-          returns_[fn.str()].insert(from.str());
+          returns_[fn.str()].insert({from.str(), only});
+        break;
+      }
+      case kKept: {
+        const uint64_t members = in.num();
+        for (uint64_t i = 0; i < members && in.ok(); ++i)
+          kept_.members.insert(in.str());
+        const uint64_t handed = in.num();
+        for (uint64_t i = 0; i < handed && in.ok(); ++i) {
+          const llvm::StringRef record = in.str();
+          const llvm::StringRef callee = in.str();
+          const uint32_t param = in.u32();
+          if (callee.empty())
+            keptWhole_.insert(record);
+          else
+            keptBy_.emplace(record, parameter(callee, param));
+        }
         break;
       }
       default:
@@ -598,8 +801,8 @@ private:
       changed = false;
       for (const auto &[fn, from] : returns_)
         if (!allocators_.count(fn) &&
-            std::all_of(from.begin(), from.end(), [&](const std::string &a) {
-              return allocators_.count(a) != 0;
+            std::all_of(from.begin(), from.end(), [&](const auto &a) {
+              return a.second && allocators_.count(a.first) != 0;
             })) {
           allocators_.insert(fn);
           changed = true;
@@ -620,6 +823,17 @@ private:
     }
   }
 
+  // What is done to objects where they are kept, whoever made them.
+  void settleKept() {
+    for (const auto &[record, callee] : keptBy_) {
+      Setting by;
+      adopt(by, callee);
+      if (by.whole)
+        keptWhole_.insert(record);
+      kept_.members.insert(by.members.begin(), by.members.end());
+    }
+  }
+
   // A parameter no fact describes is one of a function without an indexed
   // body: it may set anything.
   bool adopt(Setting &setting, const std::string &callee) const {
@@ -634,18 +848,20 @@ private:
     return merge(setting, from);
   }
 
-  Setting everythingSet(const Factory &factory) const {
-    Setting out = factory.set;
-    for (const std::string &callee : factory.set.handedTo)
+  Setting everythingSet(const std::vector<const Factory *> &copies) const {
+    Setting out = copies.front()->set;
+    for (const std::string &callee : copies.front()->set.handedTo)
       adopt(out, callee);
     // A caller may finish the object it was given, also one that got it
     // from a function that returns the factory's result.
-    std::set<std::string> sources{factory.fn.str()};
+    std::set<std::string> sources;
+    for (const Factory *copy : copies)
+      sources.insert(copy->fn.str());
     for (bool changed = true; changed;) {
       changed = false;
       for (const auto &[fn, from] : returns_)
-        for (const std::string &source : from)
-          if (sources.count(source))
+        for (const auto &source : from)
+          if (sources.count(source.first))
             changed = sources.insert(fn).second || changed;
     }
     for (const std::string &source : sources) {
@@ -656,7 +872,6 @@ private:
       const std::vector<std::string> to = later.handedTo;
       for (const std::string &callee : to)
         adopt(later, callee);
-      later.whole = false; // stored somewhere: it keeps what it has
       merge(out, later);
     }
     return out;
@@ -695,7 +910,11 @@ private:
   std::map<std::string, Setting> results_;
   llvm::StringMap<std::vector<Member>> records_;
   llvm::StringMap<ReadFact> reads_;
-  std::map<std::string, std::set<std::string>> returns_;
+  // By function, with whether returning it is all that is done.
+  std::map<std::string, std::set<std::pair<std::string, bool>>> returns_;
+  Setting kept_;
+  std::set<llvm::StringRef> keptWhole_; // records
+  std::set<std::pair<llvm::StringRef, std::string>> keptBy_;
   std::set<std::string> allocators_;
 };
 
