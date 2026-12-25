@@ -140,8 +140,37 @@ bool isDispatched(const clang::CallExpr *call);
 // throw, or a call that does not return.
 bool isExit(const clang::Stmt *stmt);
 
+// What only runs under a condition in one function body. survey() takes
+// every statement in the order forEachStmt visits them, parents first.
+class Conditions {
+public:
+  void clear();
+  void survey(const clang::Stmt *stmt);
+
+  // The innermost branch a statement is in; null when it is always reached.
+  const clang::Stmt *branchOf(const clang::Stmt *stmt) const {
+    return branch_.lookup(stmt);
+  }
+  // Calls `visit(condition)` for each condition around a statement, with null
+  // for a loop or a handler without one.
+  void around(const clang::Stmt *stmt,
+              llvm::function_ref<void(const clang::Expr *)> visit) const;
+
+  // The conditions that decide whether the function goes on, with where.
+  using Test = std::pair<const clang::Expr *, clang::SourceLocation>;
+  const std::vector<Test> &tests() const { return tests_; }
+
+private:
+  llvm::DenseMap<const clang::Stmt *, const clang::Stmt *> branch_;
+  // A branch's condition, and the branch it is in.
+  llvm::DenseMap<const clang::Stmt *,
+                 std::pair<const clang::Expr *, const clang::Stmt *>>
+      why_;
+  std::vector<Test> tests_;
+};
+
 // Strips parentheses, casts, and the temporaries and cleanups around an
-// expression.
+// expression, and takes a statement expression's last one.
 const clang::Expr *stripCasts(const clang::Expr *expr);
 
 } // namespace vycor

@@ -18,6 +18,7 @@
 #include "vycor/check/GlobalIndex.h"
 #include "vycor/check/Indexer.h"
 #include "vycor/check/InferredFormat.h"
+#include "vycor/check/AllocatorMismatch.h"
 #include "vycor/check/ErrorPointer.h"
 #include "vycor/check/VoidContext.h"
 
@@ -158,6 +159,8 @@ const std::vector<FactCheck> &factChecks() {
        analyzeVoidContexts},
       {"error-pointer-mismatch", collectErrorPointerFacts,
        analyzeErrorPointers},
+      {"allocator-mismatch", collectAllocatorFacts,
+       analyzeAllocators},
   };
   return checks;
 }

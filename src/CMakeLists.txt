@@ -8,6 +8,7 @@ add_library(vycor_lib
   check/FactAst.cpp
   check/FactCheck.cpp
   check/InferredFormat.cpp
+  check/AllocatorMismatch.cpp
   check/ErrorPointer.cpp
   check/VoidContext.cpp
   check/CallbackUnderLock.cpp

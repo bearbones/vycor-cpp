@@ -320,6 +320,13 @@ Enabling one turns the `--checkpoint` journal off. Tests:
   Collection walks each body in execution order and forgets values that
   differ between branches. Reference:
   `docs/checks/error-pointer-mismatch.md`.
+- `allocator-mismatch` (`check/AllocatorMismatch.cpp`): every value stored
+  to a member, returned by a function or held by a local is an allocation of
+  a known family, another member or result, null, or unknown; the join
+  closes them over the program. A release that accepts none of the families
+  that can reach it is reported, and one unknown value silences it.
+  Releases through a parameter count when the function always makes them.
+  Reference: `docs/checks/allocator-mismatch.md`.
 
 ### `morph` — AST-Based Transformations
 
