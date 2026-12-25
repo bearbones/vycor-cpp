@@ -53,7 +53,9 @@ say what it is.
 - **A pair of members:** the function and the object are stored to such
   members of one object, by assignment or in an initializer.
 
-A registration whose path to the call is not found is not reported.
+A registration whose path to the call is not found is not reported. When a
+function stores several functions and several objects to the same members,
+which belong together is not known, and none is reported.
 
 ## Which types agree
 
@@ -66,7 +68,8 @@ Two types can share an address, and are not reported, when
 - both start with a member of the same name and type (a common header);
 - either is raw storage: an array of bytes at its start makes up at least
   half of it;
-- no translation unit holds the definition of one of them.
+- the definition of one of them is not known: no TU that casts, passes or
+  takes it as a parameter in its own source file sees the definition.
 
 ## Limits
 

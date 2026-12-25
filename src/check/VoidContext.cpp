@@ -172,6 +172,11 @@ private:
 
   // The type of the object a void * expression was made from.
   Pointee sourceOf(const clang::Expr *expr) {
+    if (const clang::Expr *value = resolve(expr);
+        !value || value->isValueDependent() ||
+        value->isNullPointerConstant(
+            context_, clang::Expr::NPC_ValueDependentIsNotNull))
+      return {};
     while (expr) {
       expr = expr->IgnoreParens();
       const clang::QualType type = expr->getType();
@@ -200,7 +205,10 @@ private:
     std::vector<std::string> inside;
     bool raw = false;
     std::string first;
-    atOffsetZero(record, inside, raw, first, 0);
+    llvm::DenseSet<const clang::RecordDecl *> seen;
+    atOffsetZero(record, inside, raw, first, seen);
+    std::sort(inside.begin(), inside.end());
+    inside.erase(std::unique(inside.begin(), inside.end()), inside.end());
     out_.num(kLayout);
     out_.str(key);
     out_.num(raw);
@@ -212,9 +220,10 @@ private:
 
   void atOffsetZero(const clang::RecordDecl *record,
                     std::vector<std::string> &inside, bool &raw,
-                    std::string &first, unsigned depth) {
+                    std::string &first,
+                    llvm::DenseSet<const clang::RecordDecl *> &seen) {
     record = record->getDefinition();
-    if (!record || record->isInvalidDecl() || depth > 16)
+    if (!record || record->isInvalidDecl() || !seen.insert(record).second)
       return;
     const clang::ASTRecordLayout &layout =
         context_.getASTRecordLayout(record);
@@ -229,7 +238,7 @@ private:
         if (!offset.isZero())
           continue;
         inside.push_back(names_.key(base).str());
-        atOffsetZero(base, inside, raw, first, depth + 1);
+        atOffsetZero(base, inside, raw, first, seen);
       }
     for (const clang::FieldDecl *field : record->fields()) {
       if (field->isBitField() ||
@@ -261,7 +270,7 @@ private:
           !key.empty())
         inside.push_back(levels + key.str());
       if (levels.empty())
-        atOffsetZero(type->getDecl(), inside, raw, first, depth + 1);
+        atOffsetZero(type->getDecl(), inside, raw, first, seen);
     }
   }
 
@@ -369,6 +378,7 @@ private:
   struct Assignment {
     const clang::MemberExpr *field;
     const clang::Expr *value;
+    bool conditional;
   };
 
   void start(const clang::NamedDecl *at, const clang::FunctionDecl *fn) {
@@ -380,11 +390,19 @@ private:
     casts_.clear();
     conditional_.clear();
     guards_.clear();
+    tests_.clear();
   }
 
   void function(const clang::FunctionDecl *fn) {
     start(fn, fn);
+    // Another TU may only see these types declared.
+    if (context_.getSourceManager().isWrittenInMainFile(
+            context_.getSourceManager().getExpansionLoc(fn->getLocation())))
+      for (const clang::ParmVarDecl *param : fn->parameters())
+        pointeeOf(param->getType());
     forEachStmt(fn, [&](const clang::Stmt *stmt) { survey(stmt); });
+    for (const auto &[condition, at] : tests_)
+      guardedBy(condition, at, 0);
     forEachStmt(fn, [&](const clang::Stmt *stmt) { read(stmt); });
     parameterCasts();
     storedPairs();
@@ -396,15 +414,17 @@ private:
     if (const auto *decls = llvm::dyn_cast<clang::DeclStmt>(stmt))
       for (const clang::Decl *decl : decls->decls())
         if (const auto *var = llvm::dyn_cast<clang::VarDecl>(decl))
-          if (var->hasInit() && var->getType()->isPointerType())
+          if (var->hasInit())
             values_.try_emplace(var, var->getInit());
     const auto change = [&](const clang::Expr *target,
                             const clang::Expr *value) {
       const clang::VarDecl *var = variableIn(target);
       if (!var)
         return;
-      if (llvm::isa<clang::ParmVarDecl>(var))
+      if (llvm::isa<clang::ParmVarDecl>(var)) {
         changed_.insert(var);
+        return;
+      }
       // A second value leaves the variable unknown.
       auto [it, added] = values_.try_emplace(var, value);
       if (!added)
@@ -459,12 +479,25 @@ private:
       leaves = leaves || llvm::isa<clang::ReturnStmt, clang::GotoStmt>(inner);
     });
     if (leaves)
-      forEachStmt(condition, [&](const clang::Stmt *inner) {
-        if (const auto *ref = llvm::dyn_cast<clang::DeclRefExpr>(inner))
-          if (const auto *param =
-                  llvm::dyn_cast<clang::ParmVarDecl>(ref->getDecl()))
-            guards_.try_emplace(param, stmt->getBeginLoc());
-      });
+      tests_.emplace_back(condition, stmt->getBeginLoc());
+  }
+
+  // The parameters a test looks at, through locals that hold one value.
+  void guardedBy(const clang::Expr *condition, clang::SourceLocation at,
+                 unsigned depth) {
+    forEachStmt(condition, [&](const clang::Stmt *inner) {
+      const auto *ref = llvm::dyn_cast<clang::DeclRefExpr>(inner);
+      if (!ref)
+        return;
+      if (const auto *param =
+              llvm::dyn_cast<clang::ParmVarDecl>(ref->getDecl())) {
+        guards_.try_emplace(param, at);
+        return;
+      }
+      auto it = values_.find(ref->getDecl());
+      if (it != values_.end() && it->second && depth < 4)
+        guardedBy(it->second, at, depth + 1);
+    });
   }
 
   // Whether the function may decide, by something else than the parameter
@@ -491,7 +524,8 @@ private:
         if (const auto *member = llvm::dyn_cast<clang::MemberExpr>(
                 op->getLHS()->IgnoreParens()))
           if (llvm::isa<clang::FieldDecl>(member->getMemberDecl()))
-            fieldWrites_.push_back({member, op->getRHS()});
+            fieldWrites_.push_back(
+                {member, op->getRHS(), conditional_.contains(op)});
       } else if (op->isAdditiveOp()) {
         offsetFrom(op->getLHS());
         offsetFrom(op->getRHS());
@@ -524,14 +558,12 @@ private:
       return;
     ParameterCast &seen = casts_[*param];
     const Pointee to = pointeeOf(cast->getType());
-    if (depends(cast, *param) || to.key.empty() || (!seen.to.key.empty() && seen.to.key != to.key)) {
-      seen.unclear = true;
-      return;
-    }
-    if (seen.to.key.empty()) {
+    seen.unclear = seen.unclear || to.key.empty() ||
+                   (!seen.to.key.empty() && seen.to.key != to.key);
+    if (seen.to.key.empty())
       seen.to = to;
+    if (!seen.at.isValid() && !depends(cast, *param))
       seen.at = cast->getBeginLoc();
-    }
   }
 
   void parameterCasts() {
@@ -541,10 +573,11 @@ private:
     std::sort(params.begin(), params.end());
     for (uint32_t param : params) {
       const ParameterCast &cast = casts_[param];
-      out_.num(cast.unclear ? kUnclear : kCasts);
+      const bool unclear = cast.unclear || !cast.at.isValid();
+      out_.num(unclear ? kUnclear : kCasts);
       out_.str(names_.key(fn_));
       out_.num(param);
-      if (cast.unclear)
+      if (unclear)
         continue;
       type(cast.to);
       out_.str(fn_->getQualifiedNameAsString());
@@ -584,7 +617,7 @@ private:
           caller(call->getBeginLoc());
         } else if (const auto param = ownParameter(args[i])) {
           if (depends(call, *param)) {
-            casts_[*param].unclear = true;
+            casts_.try_emplace(*param); // no contract unless a cast makes one
           } else {
             out_.num(kHandsOn);
             out_.str(names_.key(fn_));
@@ -630,9 +663,14 @@ private:
 
   void callThroughPointer(const clang::CallExpr *call,
                           llvm::ArrayRef<const clang::Expr *> args) {
-    const auto fnParam = ownParameter(call->getCallee());
-    const clang::MemberExpr *fnField =
-        fnParam ? nullptr : fieldIn(call->getCallee());
+    const clang::Expr *callee = stripCasts(call->getCallee());
+    while (const auto *op = llvm::dyn_cast<clang::UnaryOperator>(callee)) {
+      if (op->getOpcode() != clang::UO_Deref)
+        break;
+      callee = stripCasts(op->getSubExpr()); // (*fn)(context)
+    }
+    const auto fnParam = ownParameter(callee);
+    const clang::MemberExpr *fnField = fnParam ? nullptr : fieldIn(callee);
     if (!fnParam && !fnField)
       return;
     for (unsigned i = 0; i < args.size(); ++i) {
@@ -664,16 +702,33 @@ private:
     }
   }
 
-  // x->run = f; x->context = p; in one function.
+  // x->run = f; x->context = p; in one function. When both are written
+  // more than once, or one under a condition the other does not share, which
+  // two belong together is not known.
   void storedPairs() {
+    const auto alone = [&](const Assignment &write) {
+      return std::count_if(
+                 fieldWrites_.begin(), fieldWrites_.end(),
+                 [&](const Assignment &other) {
+                   return other.field->getMemberDecl() ==
+                              write.field->getMemberDecl() &&
+                          same(other.field->getBase(), write.field->getBase());
+                 }) == 1;
+    };
     for (const Assignment &run : fieldWrites_) {
       if (!run.field->getType()->isFunctionPointerType())
         continue;
-      for (const Assignment &context : fieldWrites_)
-        if (isVoidPointer(context.field->getType()) &&
-            same(run.field->getBase(), context.field->getBase()))
+      const bool oneRun = alone(run);
+      for (const Assignment &context : fieldWrites_) {
+        if (!isVoidPointer(context.field->getType()) ||
+            !same(run.field->getBase(), context.field->getBase()))
+          continue;
+        const bool oneContext = alone(context);
+        if ((oneRun && oneContext) || (oneRun && !run.conditional) ||
+            (oneContext && !context.conditional))
           pair(run.field->getMemberDecl(), run.value,
                context.field->getMemberDecl(), context.value);
+      }
     }
   }
 
@@ -689,7 +744,7 @@ private:
     if (const auto *cxx = llvm::dyn_cast<clang::CXXRecordDecl>(record))
       at = cxx->getNumBases();
     for (const clang::FieldDecl *field : record->fields()) {
-      if (field->isUnnamedBitField())
+      if (field->isBitField() && !field->getDeclName())
         continue;
       if (at >= list->getNumInits())
         break;
@@ -737,7 +792,7 @@ private:
 
   struct ParameterCast {
     Pointee to;
-    clang::SourceLocation at;
+    clang::SourceLocation at; // of a cast that is always reached
     bool unclear = false;
   };
 
@@ -752,6 +807,7 @@ private:
   // the function goes on, with where.
   llvm::DenseSet<const clang::Stmt *> conditional_;
   llvm::DenseMap<const clang::ParmVarDecl *, clang::SourceLocation> guards_;
+  std::vector<std::pair<const clang::Expr *, clang::SourceLocation>> tests_;
   // The one value of a local, or null when it has several.
   llvm::DenseMap<const clang::ValueDecl *, const clang::Expr *> values_;
   llvm::DenseSet<const clang::ValueDecl *> changed_;
@@ -1049,6 +1105,16 @@ private:
     return la && lb && !la->first.empty() && la->first == lb->first;
   }
 
+  // "(anonymous struct at x.c:3:1)" changes when the file does.
+  static std::string withoutPlace(llvm::StringRef name) {
+    const size_t at = name.find(" at ");
+    const size_t end = name.rfind(')');
+    if (at == llvm::StringRef::npos || end == llvm::StringRef::npos ||
+        end < at)
+      return name.str();
+    return (name.take_front(at) + name.drop_front(end)).str();
+  }
+
   bool judge(const GivenFact &given, llvm::StringRef fn, uint32_t param,
              std::vector<Diagnostic> &diagnostics) {
     auto it = casts_.find(parameter(fn, param));
@@ -1068,8 +1134,8 @@ private:
              : " as the context of ") +
         cast.fnName.str() + ", which casts it to " + to + " at " +
         cast.site.str() + ". Neither type holds the other at its start.";
-    diag.entities = {cast.fnName.str(), given.type.name.str(),
-                     cast.type.name.str()};
+    diag.entities = {cast.fnName.str(), withoutPlace(given.type.name),
+                     withoutPlace(cast.type.name)};
     diag.scope = given.scope.str();
     diagnostics.push_back(std::move(diag));
     return true;

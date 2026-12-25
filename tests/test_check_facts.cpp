@@ -1043,6 +1043,85 @@ int at_start = (checked(1, new B), 0);
   CHECK(lines(found) == Lines{"use.cpp:26", "use.cpp:29"});
 }
 
+TEST_CASE("void-context: which writes and values belong together",
+          "[check][void-context]") {
+  const auto found = contexts({{"use.cpp", R"cpp(
+struct A { int x; }; struct B { long y; };
+void take_a(void *p) { static_cast<A *>(p)->x = 1; }
+void take_b(void *p) { static_cast<B *>(p)->y = 1; }
+struct Hook { void (*run)(void *); void *context; };
+void fire(Hook *h) { h->run(h->context); }
+void branches(Hook *h, A *a, B *b, bool first) {
+  if (first) { h->run = take_a; h->context = a; }
+  else { h->run = take_b; h->context = b; }
+}
+void shared(Hook *h, B *b, bool first) {
+  if (first) h->run = take_a; else h->run = take_b;
+  h->context = b;                       // wrong for take_a
+}
+void replaced(void *p, void *q) { static_cast<A *>(p)->x = 1; p = q;
+                                  static_cast<A *>(p)->x = 1; }
+void uses(A *a, B *b) { replaced(a, b); }
+void twice(void *p, bool again) {
+  static_cast<A *>(p)->x = 1;
+  if (again) static_cast<A *>(p)->x = 2;
+}
+void aliased(void *p, int kind) {
+  int is_a = kind;
+  if (!is_a) return;
+  static_cast<A *>(p)->x = 1;
+}
+void invoke(void (*fn)(void *), void *context) { (*fn)(context); }
+void all(A *a, B *b) {
+  twice(b, true);
+  aliased(b, 0);
+  invoke(take_a, b);
+  invoke(take_a, a);
+  take_a((B *)nullptr);
+  B *none = nullptr;
+  take_a(none);
+}
+)cpp"}});
+  CHECK(lines(found) == Lines{"use.cpp:13", "use.cpp:29", "use.cpp:31"});
+}
+
+TEST_CASE("void-context: a type another TU defines",
+          "[check][void-context]") {
+  const auto found = contexts(
+      {{"cast.cpp", R"cpp(struct A; void work(A *);
+void take(void *p) { work(static_cast<A *>(p)); }
+)cpp"},
+       {"use.cpp", R"cpp(struct A { int x; }; struct B { long y; };
+void take(void *);
+void work(A *a) { a->x = 1; }
+void f(B *b) { take(b); }
+)cpp"}});
+  CHECK(lines(found) == Lines{"use.cpp:4"});
+}
+
+TEST_CASE("void-context: nested unions and unnamed types",
+          "[check][void-context]") {
+  std::string deep = "union U0 { int a; long b; };\n";
+  for (int i = 1; i < 40; ++i) {
+    const std::string at = std::to_string(i);
+    const std::string of = "U" + std::to_string(i - 1);
+    deep += "union U" + at + " { " + of + " a; " + of + " b; " + of + " c; };";
+  }
+  const auto probe = [&](const std::string &prefix) {
+    return contexts({{"use.cpp", prefix + deep + R"cpp(
+struct Expected { char *value; };
+void take(void *p) { static_cast<Expected *>(p)->value = nullptr; }
+struct Holder { struct { double x; } inner; } holder;
+void f(U39 *u) { take(u); take(&holder.inner); }
+)cpp"}});
+  };
+  const auto first = probe(""), moved = probe("// a comment\n");
+  REQUIRE(first.size() == 2);
+  REQUIRE(moved.size() == 2);
+  for (size_t i = 0; i < 2; ++i)
+    CHECK(first[i].entities == moved[i].entities);
+}
+
 TEST_CASE("void-context: the scope of a finding has no path",
           "[check][void-context]") {
   const auto found = contexts({{"use.c", R"cpp(
