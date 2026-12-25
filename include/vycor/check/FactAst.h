@@ -170,7 +170,7 @@ private:
 };
 
 // Strips parentheses, casts, and the temporaries and cleanups around an
-// expression.
+// expression, and takes a statement expression's last one.
 const clang::Expr *stripCasts(const clang::Expr *expr);
 
 } // namespace vycor

@@ -57,13 +57,15 @@ constexpr FamilyName kFamilyNames[] = {
 };
 
 uint32_t allocationFamily(llvm::StringRef name) {
+  name.consume_back("_noprof"); // what the kernel's macros of the name call
   if (isOneOf(name, {"malloc", "calloc", "realloc", "reallocarray", "strdup",
                      "strndup", "wcsdup", "aligned_alloc", "memalign",
                      "valloc"}))
     return kMalloc;
   if (isOneOf(name, {"kmalloc", "kzalloc", "kcalloc", "kmalloc_array",
                      "kstrdup", "kstrndup", "kmemdup", "krealloc",
-                     "kmalloc_node", "kzalloc_node", "kasprintf"}))
+                     "kmalloc_node", "kzalloc_node", "kasprintf",
+                     "krealloc_array", "kmemdup_nul"}))
     return kKmalloc;
   if (isOneOf(name, {"vmalloc", "vzalloc", "vmalloc_user", "vcalloc",
                      "vmalloc_array", "vmalloc_node", "vzalloc_node"}))

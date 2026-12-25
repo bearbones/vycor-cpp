@@ -270,13 +270,6 @@ private:
     expr = stripCasts(expr);
     if (!expr || expr->isValueDependent())
       return 0;
-    if (const auto *block = llvm::dyn_cast<clang::StmtExpr>(expr)) {
-      const clang::CompoundStmt *body = block->getSubStmt();
-      const auto *last = body && !body->body_empty()
-                             ? llvm::dyn_cast<clang::Expr>(body->body_back())
-                             : nullptr;
-      return last ? valueOf(last) : 0;
-    }
     if (const auto *op = llvm::dyn_cast<clang::BinaryOperator>(expr);
         op && op->getOpcode() == clang::BO_Comma)
       return valueOf(op->getRHS());

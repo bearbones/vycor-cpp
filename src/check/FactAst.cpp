@@ -309,6 +309,13 @@ const clang::Expr *stripCasts(const clang::Expr *expr) {
       next = temp->getSubExpr();
     else if (const auto *arg = llvm::dyn_cast<clang::CXXDefaultArgExpr>(next))
       next = arg->getExpr();
+    else if (const auto *block = llvm::dyn_cast<clang::StmtExpr>(next)) {
+      // ({ ...; value; })
+      const clang::CompoundStmt *body = block->getSubStmt();
+      if (const auto *last = llvm::dyn_cast_or_null<clang::Expr>(
+              body->body_empty() ? nullptr : body->body_back()))
+        next = last;
+    }
     if (next == expr)
       return expr;
     expr = next;

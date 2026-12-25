@@ -1640,6 +1640,34 @@ void f(Box &x, Base &base) {
   CHECK(lines(found) == Lines{"use.cpp:24", "use.cpp:25"});
 }
 
+TEST_CASE("allocator-mismatch: the kernel's families, behind macros",
+          "[check][allocator-mismatch]") {
+  const auto found = allocators({{"mem.h", R"cpp(#pragma once
+void *vzalloc_noprof(unsigned long n);
+void *kmalloc_noprof(unsigned long n);
+#define tagged(call) ({ __typeof__(call) _res; if (profiling()) _res = call; \
+                        else _res = call; _res; })
+#define vzalloc(n) ({ tagged(vzalloc_noprof(n)); })
+#define kmalloc(n) ({ tagged(kmalloc_noprof(n)); })
+int profiling();
+void kfree(const void *p);
+void vfree(const void *p);
+void kvfree(const void *p);
+struct Adapter { void *hal, *priv; };
+)cpp"},
+                                {"make.cpp", R"cpp(#include "mem.h"
+void make(Adapter *a) { a->hal = vzalloc(8); a->priv = kmalloc(8); }
+)cpp"},
+                                {"drop.cpp", R"cpp(#include "mem.h"
+void good(Adapter *a) { vfree(a->hal); kvfree(a->hal); kfree(a->priv); }
+void bad(Adapter *a) {
+  if (a->hal)
+    kfree(a->hal);
+}
+)cpp"}});
+  CHECK(lines(found) == Lines{"drop.cpp:5"});
+}
+
 TEST_CASE("allocator-mismatch: allocators of a class or a namespace are not "
           "the library's",
           "[check][allocator-mismatch]") {
