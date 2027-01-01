@@ -498,6 +498,18 @@ TEST_CASE("paging details", "[paging][tools]") {
     CHECK(objectOf(next).getBoolean("truncated") == true);
   }
 
+  SECTION("a truncated target page can contain a complete site list") {
+    auto result = f.run("list_callback_sites", {{"limit", 1}, {"site_limit", 1}});
+    const auto &obj = objectOf(result);
+    CHECK(obj.getBoolean("truncated") == true);
+    const auto *targets = obj.getArray("targets");
+    REQUIRE(targets != nullptr);
+    REQUIRE(targets->size() == 1);
+    const auto &target = objectOf((*targets)[0]);
+    CHECK(target.getInteger("siteCount") == 1);
+    CHECK(target.getBoolean("sitesTruncated") == false);
+  }
+
   SECTION("callback sites are capped per target") {
     // One target with many sites: every caller_i registers cb_shared.
     for (int i = 0; i < kN; ++i)
