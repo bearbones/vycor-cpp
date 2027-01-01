@@ -180,6 +180,25 @@ TEST_CASE("morph preserves a macro at the boundary of a bound expression",
   CHECK(readFile(source.path) == "#define ONE 1\nint a = (ONE + 2);\n");
 }
 
+TEST_CASE("morph flatten keeps parenthesized chains as single operands",
+          "[transforms][template]") {
+  const std::string prelude = "void check(bool); void all(...);\n"
+                              "void f(bool a, bool b, bool c, bool d) {\n";
+  SourceFile source(prelude + "  check(a && b && c && d);\n"
+                              "  check(a && (b && c) && d);\n}\n");
+  auto tmpl =
+      vycor::parseTemplate("all({{arg | flatten(\"&&\") | join(\", \")}})");
+  REQUIRE(tmpl);
+  vycor::TransformPipeline pipeline;
+  pipeline.addPass(
+      {{R"(callExpr(hasArgument(0, expr().bind("arg"))))", "call",
+        vycor::makeTemplateCallback(std::move(*tmpl), "call", "node", {})}});
+  REQUIRE(pipeline.execute({}, {source.path.str().str()}, false,
+                           {"-std=c++17"}) == 0);
+  CHECK(readFile(source.path) == prelude + "  all(a, b, c, d);\n"
+                                           "  all(a, (b && c), d);\n}\n");
+}
+
 TEST_CASE("macro-expansion rules can opt in to body tokens", "[transforms]") {
   const std::string original = "#define OR(a,b) ((a) || (b))\nbool f(bool a, "
                                "bool b) { return OR(a,b); }\n";
