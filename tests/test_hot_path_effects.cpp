@@ -119,8 +119,10 @@ struct ProfileSpec {
       record["name"] = "f" + std::to_string(line);
       record["count"] = entries;
       record["filenames"] = llvm::json::Array{file};
-      record["regions"] = llvm::json::Array{
-          llvm::json::Array{line, 1, line, 400, entries, 0, 0, 0}};
+      // Array{Array{...}} can select the copy constructor and flatten the row.
+      llvm::json::Array regions;
+      regions.push_back(llvm::json::Array{line, 1, line, 400, entries, 0, 0, 0});
+      record["regions"] = std::move(regions);
       records.push_back(std::move(record));
     }
     for (const auto &[line, col, count] : sites)
@@ -183,8 +185,9 @@ std::vector<std::string> describe(const CallGraph &graph,
 CoverageProfile parseProfile(const std::string &json) {
   CoverageProfile profile;
   std::string error;
+  const bool parsed = CoverageProfile::parse(json, profile, error);
   INFO(error);
-  REQUIRE(CoverageProfile::parse(json, profile, error));
+  REQUIRE(parsed);
   return profile;
 }
 
