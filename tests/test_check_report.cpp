@@ -864,3 +864,50 @@ TEST_CASE("Non-UTF-8 bytes in paths, messages, and suppressions round-trip "
   REQUIRE(bool(uri));
   CHECK(*uri == "src/a%E9.cpp");
 }
+
+TEST_CASE("Block-comment vycor-disable markers do not treat closing */ as '*'",
+          "[CheckReport]") {
+  std::string code =
+      "/* vycor-disable-next-line adl-visibility */\n"          // 1
+      "void f() { scale(v, 1.0); }\n"                           // 2
+      "void g() { scale(v, 2.0); } "                            // 3
+      "/* vycor-disable-line adl-visibility*/\n"
+      "/* vycor-disable-next-line * */\n"                       // 4
+      "void h() { scale(v, 3.0); }\n"                           // 5
+      "/* vycor-disable-line */\n";                             // 6
+  auto parsed = parseSuppressions(code, kRoot + "/block.cpp", "block.cpp");
+  REQUIRE(parsed.size() == 3);
+  CHECK(parsed[0].line == 1);
+  CHECK(parsed[0].ownLine);
+  CHECK(parsed[0].checks == std::vector<std::string>{"adl-visibility"});
+  CHECK(parsed[1].line == 3);
+  CHECK_FALSE(parsed[1].ownLine);
+  CHECK(parsed[1].checks == std::vector<std::string>{"adl-visibility"});
+  CHECK(parsed[2].line == 4);
+  CHECK(parsed[2].ownLine);
+  CHECK(parsed[2].checks == std::vector<std::string>{"*"});
+
+  Diagnostic adl2 = adlAt(kRoot + "/block.cpp:2:12");
+  Diagnostic esc2;
+  esc2.kind = Diagnostic::Exception_Escape;
+  esc2.callLocation = kRoot + "/block.cpp:2:6";
+  esc2.entities = {"f"};
+  esc2.message = "Exception escape in f";
+
+  Diagnostic adl3 = adlAt(kRoot + "/block.cpp:3:12");
+  Diagnostic esc5;
+  esc5.kind = Diagnostic::Exception_Escape;
+  esc5.callLocation = kRoot + "/block.cpp:5:6";
+  esc5.entities = {"h"};
+  esc5.message = "Exception escape in h";
+
+  auto findings = buildFindings({adl2, esc2, adl3, esc5}, kRoot);
+  std::vector<Suppression> unused;
+  CHECK(applyInlineSuppressions(findings, {}, kRoot, unused,
+                                readerFor({{kRoot + "/block.cpp", code}})) ==
+        3);
+  REQUIRE(findings.size() == 1);
+  CHECK(findings[0].line == 2);
+  CHECK(findings[0].check == "exception-escape");
+  CHECK(unused.empty());
+}

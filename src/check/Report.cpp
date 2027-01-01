@@ -694,7 +694,13 @@ std::vector<Suppression> parseSuppressions(llvm::StringRef text,
       s.file = file;
       s.line = lineNo;
       s.ownLine = (groups[2] == "next-line");
-      llvm::StringRef rawChecks = groups[3].trim();
+      llvm::StringRef rawChecks = groups[3];
+      // A check list may hold '*', so in a block comment the match also takes
+      // the '*' of the closing "*/".
+      if (groups[1] == "/*" && rawChecks.end() != line.end() &&
+          *rawChecks.end() == '/')
+        rawChecks.consume_back("*");
+      rawChecks = rawChecks.trim();
       llvm::SmallVector<llvm::StringRef, 4> names;
       rawChecks.split(names, ',', -1, /*KeepEmpty=*/false);
       for (auto part : names) {
