@@ -19,6 +19,7 @@
 // (real binary, SARIF schema, execution-mode identity) is
 // scripts/check-gate-check.py (ctest check_gate).
 
+#include "vycor/callgraph/Utf8.h"
 #include "vycor/check/Analyzer.h"
 #include "vycor/check/CheckSet.h"
 #include "vycor/check/Report.h"
@@ -753,4 +754,113 @@ TEST_CASE("vycor-disable-next-line and vycor-disable-line suppress findings",
   REQUIRE(findings.size() == 1);
   CHECK(findings[0].line == 4);
   CHECK(unused.empty());
+}
+
+TEST_CASE("Non-UTF-8 bytes in paths, messages, and suppressions round-trip "
+          "through JSON, SARIF, and baselines without U+FFFD",
+          "[CheckReport]") {
+  const std::string fileE9 = "src/a\xe9.cpp";
+  const std::string fileE8 = "src/a\xe8.cpp";
+  const std::string rawMsg = "Fragile ADL resolution in caf\xe9";
+  const std::string rawDetail = "bad token \xf1";
+  const std::string rawCheck = "org-\xe9";
+
+  Diagnostic d1 = adlAt(kRoot + "/" + fileE9 + ":4:3");
+  d1.message = rawMsg;
+  Diagnostic d2 = adlAt(kRoot + "/" + fileE8 + ":7:3");
+  d2.kind = Diagnostic::Custom;
+  d2.checkName = rawCheck;
+  d2.entities = {"sym\xe8"};
+  d2.message = rawMsg;
+
+  CheckRun run;
+  run.projectRoot = kRoot;
+  run.tus = {{kRoot + "/" + fileE9, {TuStatus::Indexed, ""}},
+             {kRoot + "/" + fileE8, {TuStatus::Partial, rawDetail}}};
+  run.checks = {"adl-visibility", rawCheck};
+  run.findings = buildFindings({d1, d2}, kRoot);
+  run.reportUnusedSuppressions = true;
+  run.unusedSuppressions = parseSuppressions(
+      "// vycor: ignore[" + rawCheck + "]\n", kRoot + "/" + fileE9, fileE9);
+  REQUIRE(run.unusedSuppressions.size() == 1);
+
+  llvm::SmallString<256> tmpBase;
+  REQUIRE_FALSE(
+      llvm::sys::fs::createTemporaryFile("vycor-baseline-utf8", "json", tmpBase));
+  const std::string basePath = std::string(tmpBase);
+  std::string error;
+  REQUIRE(writeBaselineFile(basePath, {run.findings[1]}, error));
+  std::vector<BaselineEntry> loadedBase;
+  REQUIRE(readBaselineFile(basePath, loadedBase, error));
+  llvm::sys::fs::remove(basePath);
+  REQUIRE(loadedBase.size() == 1);
+  CHECK(loadedBase[0].file == fileE9);
+  CHECK(loadedBase[0].message == rawMsg);
+
+  run.baselineUsed = true;
+  run.staleBaseline = loadedBase;
+
+  const std::string jsonText = render(renderJson, run);
+  CHECK(jsonText.find("\xef\xbf\xbd") == std::string::npos);
+  auto json = llvm::json::parse(jsonText);
+  REQUIRE(bool(json));
+  const auto *doc = json->getAsObject();
+  const auto *tus = doc->getArray("tus");
+  REQUIRE(tus->size() == 2);
+  const std::string tu0 =
+      fromIndexText(*(*tus)[0].getAsObject()->getString("file"));
+  const std::string tu1 =
+      fromIndexText(*(*tus)[1].getAsObject()->getString("file"));
+  CHECK(tu0 != tu1);
+  CHECK(tu0 == fileE9);
+  CHECK(tu1 == fileE8);
+  CHECK(fromIndexText(*(*tus)[1].getAsObject()->getString("detail")) ==
+        rawDetail);
+
+  const auto *jFindings = doc->getArray("findings");
+  REQUIRE(jFindings->size() == 2);
+  CHECK(fromIndexText(*(*jFindings)[0].getAsObject()->getString("file")) ==
+        fileE8);
+  CHECK(fromIndexText(*(*jFindings)[0].getAsObject()->getString("check")) ==
+        rawCheck);
+  CHECK(fromIndexText(*(*jFindings)[1].getAsObject()->getString("file")) ==
+        fileE9);
+  CHECK(fromIndexText(*(*jFindings)[1].getAsObject()->getString("message")) ==
+        rawMsg);
+
+  const auto *jStale = doc->getArray("staleBaseline");
+  REQUIRE(jStale->size() == 1);
+  CHECK(fromIndexText(*(*jStale)[0].getAsObject()->getString("file")) ==
+        fileE9);
+  CHECK(fromIndexText(*(*jStale)[0].getAsObject()->getString("message")) ==
+        rawMsg);
+
+  const auto *jUnused = doc->getArray("unusedSuppressions");
+  REQUIRE(jUnused->size() == 1);
+  CHECK(fromIndexText(*(*jUnused)[0].getAsObject()->getString("file")) ==
+        fileE9);
+  CHECK(fromIndexText(*(*(*jUnused)[0].getAsObject()->getArray("checks"))[0]
+                           .getAsString()) == rawCheck);
+
+  const std::string sarifText = render(renderSarif, run);
+  CHECK(sarifText.find("\xef\xbf\xbd") == std::string::npos);
+  auto sarif = llvm::json::parse(sarifText);
+  REQUIRE(bool(sarif));
+  const auto *sarifRun =
+      (*sarif->getAsObject()->getArray("runs"))[0].getAsObject();
+  const auto *results = sarifRun->getArray("results");
+  REQUIRE(results->size() == 2);
+  CHECK(fromIndexText(*(*results)[0].getAsObject()->getString("ruleId")) ==
+        rawCheck);
+  CHECK(fromIndexText(*(*results)[1]
+                           .getAsObject()
+                           ->getObject("message")
+                           ->getString("text")) == rawMsg);
+  auto uri = (*(*results)[1].getAsObject()->getArray("locations"))[0]
+                        .getAsObject()
+                        ->getObject("physicalLocation")
+                        ->getObject("artifactLocation")
+                        ->getString("uri");
+  REQUIRE(bool(uri));
+  CHECK(*uri == "src/a%E9.cpp");
 }

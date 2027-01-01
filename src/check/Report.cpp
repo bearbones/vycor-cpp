@@ -17,6 +17,7 @@
 
 #include "vycor/check/CheckSet.h"
 #include "vycor/callgraph/AtomicFile.h"
+#include "vycor/callgraph/Utf8.h"
 
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringExtras.h"
@@ -819,9 +820,9 @@ bool writeBaselineFile(const std::string &path,
                 const BaselineEntry &e = kv.second;
                 j.attribute("fingerprint", e.fingerprint);
                 j.attribute("count", static_cast<int64_t>(e.count));
-                j.attribute("check", e.check);
-                j.attribute("file", e.file);
-                j.attribute("message", e.message);
+                j.attribute("check", toIndexText(e.check));
+                j.attribute("file", toIndexText(e.file));
+                j.attribute("message", toIndexText(e.message));
               });
           });
         });
@@ -881,11 +882,11 @@ bool parseBaseline(llvm::StringRef text, std::vector<BaselineEntry> &entries,
       e.fingerprint = bare.str();
       e.count = 0;
       if (auto v = obj->getString("check"))
-        e.check = v->str();
+        e.check = fromIndexText(*v);
       if (auto v = obj->getString("file"))
-        e.file = v->str();
+        e.file = fromIndexText(*v);
       if (auto v = obj->getString("message"))
-        e.message = v->str();
+        e.message = fromIndexText(*v);
     }
     e.count += static_cast<unsigned>(count);
   }
@@ -1069,11 +1070,12 @@ void writeTus(llvm::json::OStream &j, const CheckRun &run) {
       const auto &outcome = tu.second;
       j.object([&] {
         j.attribute("file",
-                    run.absolutePaths ? path
-                                      : relativeToRoot(path, run.projectRoot));
+                    toIndexText(run.absolutePaths
+                                    ? path
+                                    : relativeToRoot(path, run.projectRoot)));
         j.attribute("status", checkTuStatusName(outcome.status));
         if (!outcome.detail.empty() && outcome.status != TuStatus::Indexed)
-          j.attribute("detail", outcome.detail);
+          j.attribute("detail", toIndexText(outcome.detail));
       });
     }
   });
@@ -1105,13 +1107,13 @@ void renderJson(const CheckRun &run, llvm::raw_ostream &os) {
     j.attributeArray("findings", [&] {
       for (const auto &f : run.findings)
         j.object([&] {
-          j.attribute("check", f.check);
+          j.attribute("check", toIndexText(f.check));
           j.attribute("kind", f.kind);
           j.attribute("severity", severityName(f.severity));
-          j.attribute("file", f.file);
+          j.attribute("file", toIndexText(f.file));
           j.attribute("line", static_cast<int64_t>(f.line));
           j.attribute("column", static_cast<int64_t>(f.column));
-          j.attribute("message", f.message);
+          j.attribute("message", toIndexText(f.message));
           j.attribute("fingerprint", f.fingerprint);
           if (f.rank)
             j.attribute("rank", static_cast<int64_t>(f.rank));
@@ -1123,20 +1125,20 @@ void renderJson(const CheckRun &run, llvm::raw_ostream &os) {
           j.object([&] {
             j.attribute("fingerprint", e.fingerprint);
             j.attribute("count", static_cast<int64_t>(e.count));
-            j.attribute("check", e.check);
-            j.attribute("file", e.file);
-            j.attribute("message", e.message);
+            j.attribute("check", toIndexText(e.check));
+            j.attribute("file", toIndexText(e.file));
+            j.attribute("message", toIndexText(e.message));
           });
       });
     if (run.reportUnusedSuppressions)
       j.attributeArray("unusedSuppressions", [&] {
         for (const auto &s : run.unusedSuppressions)
           j.object([&] {
-            j.attribute("file", s.file);
+            j.attribute("file", toIndexText(s.file));
             j.attribute("line", static_cast<int64_t>(s.line));
             j.attributeArray("checks", [&] {
               for (const auto &c : s.checks)
-                j.value(c);
+                j.value(toIndexText(c));
             });
           });
       });
@@ -1190,12 +1192,13 @@ void renderSarif(const CheckRun &run, llvm::raw_ostream &os) {
             j.attributeArray("rules", [&] {
               for (const auto &id : rules)
                 j.object([&] {
-                  j.attribute("id", id);
-                  j.attribute("name", id);
+                  const std::string ruleId = toIndexText(id);
+                  j.attribute("id", ruleId);
+                  j.attribute("name", ruleId);
                   std::string summary = builtinSummary(id);
                   j.attributeObject("shortDescription", [&] {
                     j.attribute("text", summary.empty()
-                                            ? "Organization check " + id
+                                            ? "Organization check " + ruleId
                                             : summary);
                   });
                   std::string help = checkHelpUri(id);
@@ -1230,7 +1233,7 @@ void renderSarif(const CheckRun &run, llvm::raw_ostream &os) {
                     if (!outcome.detail.empty())
                       text += ": " + outcome.detail;
                     text += "): " + relativeToRoot(path, run.projectRoot);
-                    j.attribute("text", text);
+                    j.attribute("text", toIndexText(text));
                   });
                   j.attributeArray("locations", [&] {
                     j.object([&] {
@@ -1247,12 +1250,12 @@ void renderSarif(const CheckRun &run, llvm::raw_ostream &os) {
         j.attributeArray("results", [&] {
           for (const auto &f : run.findings)
             j.object([&] {
-              j.attribute("ruleId", f.check);
+              j.attribute("ruleId", toIndexText(f.check));
               j.attribute("ruleIndex",
                           static_cast<int64_t>(ruleIndex[f.check]));
               j.attribute("level", severityName(f.severity));
-              j.attributeObject("message",
-                                [&] { j.attribute("text", f.message); });
+              j.attributeObject(
+                  "message", [&] { j.attribute("text", toIndexText(f.message)); });
               if (!f.path.empty())
                 j.attributeArray("locations", [&] {
                   j.object([&] {
