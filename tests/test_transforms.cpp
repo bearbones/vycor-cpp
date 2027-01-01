@@ -129,6 +129,23 @@ TEST_CASE("morph abandons staged changes when a later pass fails",
   CHECK(pipeline.getReplacements().empty());
 }
 
+TEST_CASE("morph limits matches to main-file expansions when requested",
+          "[transforms]") {
+  const std::string headerText = "constexpr int shared = 1;\n";
+  SourceFile header(headerText);
+  const std::string include = "#include \"" + header.path.str().str() + "\"\n";
+  SourceFile source(include + "int local = 1;\n");
+
+  auto rule = literalRule(1, "2");
+  rule.context = "isExpansionInMainFile()";
+  vycor::TransformPipeline pipeline;
+  pipeline.addPass({std::move(rule)});
+  REQUIRE(pipeline.execute({}, {source.path.str().str()}, false,
+                           {"-std=c++17"}) == 0);
+  CHECK(readFile(source.path) == include + "int local = 2;\n");
+  CHECK(readFile(header.path) == headerText);
+}
+
 TEST_CASE("morph composes edits to one header included through multiple names",
           "[transforms]") {
   SourceFile header("constexpr int shared = 1;\n");
