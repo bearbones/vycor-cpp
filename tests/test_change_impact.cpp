@@ -574,6 +574,13 @@ TEST_CASE("impact: shallowest depth, canonical order, witness paths",
     CHECK(d.complete()); // a depth limit is a bound, not a budget
     CHECK_FALSE(d.exhaustive());
   }
+  SECTION("a hub exactly at the fan-in limit still expands") {
+    limits.maxFanIn = 3;
+    ImpactResult h = findImpact(g, {"leaf"}, limits);
+    CHECK(names(h) == names(r));
+    CHECK(h.skippedHubs.empty());
+    CHECK(h.exhaustive());
+  }
   SECTION("hub pruning") {
     limits.maxFanIn = 2;
     ImpactResult h = findImpact(g, {"leaf"}, limits);
