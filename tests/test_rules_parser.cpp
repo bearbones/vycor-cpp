@@ -155,6 +155,28 @@ TEST_CASE("parseTemplate errors", "[template][parse]") {
 // JSON Deserialization
 // ---------------------------------------------------------------------------
 
+TEST_CASE("morph rejects macro filters on node replacements at the field path",
+          "[rules][json]") {
+  llvm::StringRef spec;
+  std::string field;
+  SECTION("default node scope with an explicit argument policy") {
+    spec = R"({"target":"x", "with":"y", "arg-only":true})";
+    field = "arg-only";
+  }
+  SECTION("explicit node scope with an empty macro list") {
+    spec = R"({"target":"x", "with":"y", "scope":"node", "macro-names":[]})";
+    field = "macro-names";
+  }
+
+  auto json = llvm::json::parse(spec);
+  REQUIRE(json);
+  JsonReplaceSpec replace;
+  llvm::json::Path::Root root("replace");
+  REQUIRE_FALSE(fromJSON(*json, replace, root));
+  CHECK(llvm::toString(root.getError()).find("replace." + field) !=
+        std::string::npos);
+}
+
 TEST_CASE("fromJSON JsonRulesFile", "[rules][json]") {
   SECTION("minimal valid rules file") {
     auto json = llvm::json::parse(R"JSON({
