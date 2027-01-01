@@ -911,3 +911,38 @@ TEST_CASE("Block-comment vycor-disable markers do not treat closing */ as '*'",
   CHECK(findings[0].check == "exception-escape");
   CHECK(unused.empty());
 }
+
+TEST_CASE("parseBaseline rejects non-integer and overflowing entry counts",
+          "[CheckReport]") {
+  std::vector<BaselineEntry> bad;
+  std::string error;
+
+  // Non-integer count values must be rejected rather than silently defaulted to 1.
+  CHECK_FALSE(parseBaseline(
+      "{\"version\": 2, \"findings\": [{\"fingerprint\": \"x\", \"count\": \"2\"}]}",
+      bad, error));
+  CHECK_FALSE(parseBaseline(
+      "{\"version\": 2, \"findings\": [{\"fingerprint\": \"x\", \"count\": 1.5}]}",
+      bad, error));
+  CHECK_FALSE(parseBaseline(
+      "{\"version\": 2, \"findings\": [{\"fingerprint\": \"x\", \"count\": null}]}",
+      bad, error));
+  CHECK_FALSE(parseBaseline(
+      "{\"version\": 2, \"findings\": [{\"fingerprint\": \"x\", \"count\": true}]}",
+      bad, error));
+  CHECK_FALSE(parseBaseline(
+      "{\"version\": 2, \"findings\": [{\"fingerprint\": \"x\", \"count\": []}]}",
+      bad, error));
+
+  // Counts >= 2^32 or merged counts exceeding unsigned max must be rejected
+  // rather than truncating or wrapping modulo 2^32.
+  CHECK_FALSE(parseBaseline(
+      "{\"version\": 2, \"findings\": "
+      "[{\"fingerprint\": \"x\", \"count\": 4294967296}]}",
+      bad, error));
+  CHECK_FALSE(parseBaseline(
+      "{\"version\": 2, \"findings\": ["
+      "{\"fingerprint\": \"x\", \"count\": 3000000000},"
+      "{\"fingerprint\": \"x\", \"count\": 2000000000}]}",
+      bad, error));
+}

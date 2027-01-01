@@ -30,6 +30,7 @@
 #include "llvm/Support/xxhash.h"
 
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <set>
 #include <tuple>
@@ -874,13 +875,22 @@ bool parseBaseline(llvm::StringRef text, std::vector<BaselineEntry> &entries,
     llvm::StringRef bare = *fp;
     if (*version == 1)
       bare = bare.split('-').first;
-    int64_t count = 1;
-    if (auto c = obj->getInteger("count")) {
+    unsigned count = 1;
+    if (const llvm::json::Value *cv = obj->get("count")) {
+      auto c = cv->getAsInteger();
+      if (!c) {
+        error = "baseline entry " + bare.str() + " has a non-integer count";
+        return false;
+      }
       if (*c < 1) {
         error = "baseline entry " + bare.str() + " has a count below 1";
         return false;
       }
-      count = *c;
+      if (*c > std::numeric_limits<unsigned>::max()) {
+        error = "baseline entry " + bare.str() + " count overflows";
+        return false;
+      }
+      count = static_cast<unsigned>(*c);
     }
     auto [it, inserted] = byFingerprint.try_emplace(bare.str());
     BaselineEntry &e = it->second;
@@ -894,7 +904,11 @@ bool parseBaseline(llvm::StringRef text, std::vector<BaselineEntry> &entries,
       if (auto v = obj->getString("message"))
         e.message = fromIndexText(*v);
     }
-    e.count += static_cast<unsigned>(count);
+    if (e.count > std::numeric_limits<unsigned>::max() - count) {
+      error = "baseline entry " + bare.str() + " count overflows";
+      return false;
+    }
+    e.count += count;
   }
   entries.clear();
   for (auto &kv : byFingerprint)
