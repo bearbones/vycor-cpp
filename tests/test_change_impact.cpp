@@ -707,6 +707,13 @@ TEST_CASE("patch mapping precisions", "[impact][patch]") {
         g, {{"/src/x.cpp", 20, 20, false}, {"/src/x.cpp", 12, 12, false}},
         "");
     CHECK(via(two, "f") == "call_site");
+
+    // A later hunk in the body must not downgrade the exact hit.
+    PatchMapping ordered = mapRangesToFunctions(
+        g, {{"/src/x.cpp", 12, 12, false}, {"/src/x.cpp", 20, 20, false}});
+    CHECK(via(ordered, "f") == "call_site");
+    CHECK(ordered.viaCallSite == 1);
+    CHECK(ordered.viaExtent == 0);
   }
 }
 
