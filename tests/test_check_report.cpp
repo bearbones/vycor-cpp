@@ -181,6 +181,19 @@ TEST_CASE("Fingerprints ignore line numbers and follow the entities",
   }
 }
 
+TEST_CASE("Findings in a sibling directory keep their own file identity",
+          "[CheckReport]") {
+  // Both paths start with the project root, but only one is under it.
+  const std::string sibling = kRoot + "-src/use.cpp";
+  auto findings = buildFindings({adlAt(kRoot + "/src/use.cpp:4:3"),
+                                 adlAt(sibling + ":4:3")},
+                                kRoot);
+  REQUIRE(findings.size() == 2);
+  CHECK(findings[0].file == sibling);
+  CHECK(findings[1].file == "src/use.cpp");
+  CHECK(findings[0].fingerprint != findings[1].fingerprint);
+}
+
 TEST_CASE("buildFindings sorts and merges duplicates; identical findings "
           "share a fingerprint",
           "[CheckReport]") {
