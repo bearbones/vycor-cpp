@@ -506,7 +506,7 @@ static int table[] = {twice(1)};
 void shared() {}
 int a() { return twice(table[0]); }
 )cpp");
-  p.tu("src/b.cpp", R"cpp(#include "../src/../inc/./api.h"
+  p.tu("src/.b.cpp", R"cpp(#include "../src/../inc/./api.h"
 int b() { shared(); return twice(table[0]); }
 )cpp");
   p.tu("c.cpp", R"cpp(#include "inc/api.h"
@@ -523,15 +523,21 @@ int c() { shared(); return twice(2); }
   SymbolInfo twice = symbolNamed(refs, "twice");
   REQUIRE(twice.declarations.size() == 1);
   CHECK(twice.declarations[0].file == header);
+  auto hasDotComponent = [](llvm::StringRef path) {
+    return std::any_of(llvm::sys::path::begin(path), llvm::sys::path::end(path),
+                       [](llvm::StringRef part) {
+                         return part == "." || part == "..";
+                       });
+  };
   for (const SymbolInfo &s : refs.allSymbols())
     for (const SymbolDeclInfo &d : s.declarations) {
       INFO(s.name << " declared in " << d.file);
-      CHECK(d.file.find("..") == std::string::npos);
+      CHECK_FALSE(hasDotComponent(d.file));
       CHECK(llvm::sys::path::is_absolute(d.file));
     }
   for (const ReferenceInfo &r : refs.allReferences()) {
     INFO(r.referrerName << " -> " << r.targetName << " at " << r.file);
-    CHECK(r.file.find("/.") == std::string::npos);
+    CHECK_FALSE(hasDotComponent(r.file));
   }
 }
 
