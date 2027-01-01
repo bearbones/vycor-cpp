@@ -421,6 +421,9 @@ TEST_CASE("a named thing the index lacks is not_found", "[query][contract]") {
   auto fn = fx.run("lookup_function", {{"name", "nope"}});
   CHECK(fn.getString("status") == "not_found");
   CHECK(exitCodeFor(valueOf(fn), "") == kExitEmpty);
+  auto lookup = fx.run("lookup_function", {{"site", "/not/indexed.cpp:1:1"}});
+  CHECK(lookup.getString("status") == "not_found");
+  CHECK(exitCodeFor(valueOf(lookup), "") == kExitEmpty);
   auto site = fx.run("query_call_site_context",
                      {{"call_site", "/not/indexed.cpp:1:1"}});
   CHECK(site.getString("status") == "not_found");
