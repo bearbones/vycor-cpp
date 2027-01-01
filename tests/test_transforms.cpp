@@ -19,7 +19,9 @@
 
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FileUtilities.h"
+#include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Path.h"
 #include <catch2/catch_test_macros.hpp>
 
 namespace {
@@ -81,6 +83,31 @@ TEST_CASE("morph previews and applies the published examples",
   CHECK(readFile(source.path) == expected);
   REQUIRE(pipeline.execute({}, files, true, {"-std=c++17"}) == 0);
   CHECK(pipeline.getReplacements().empty());
+}
+
+TEST_CASE("morph uses fixed flags only for files absent from the database",
+          "[transforms]") {
+  const std::string input =
+      "#if MODE == 1\nint a = 1;\n#elif MODE == 2\nint b = 2;\n#endif\n";
+  SourceFile listed(input), unlisted(input);
+  const std::string path = listed.path.str().str();
+  llvm::json::Array commands;
+  commands.push_back(llvm::json::Object{
+      {"directory", llvm::sys::path::parent_path(path)},
+      {"file", path},
+      {"arguments", llvm::json::Array{"clang++", "-DMODE=1", "-c", path}}});
+  SourceFile database(
+      llvm::formatv("{0}", llvm::json::Value(std::move(commands))).str());
+
+  vycor::TransformPipeline pipeline;
+  pipeline.addPass({literalRule(1, "10"), literalRule(2, "20")});
+  REQUIRE(pipeline.execute({database.path.str().str()},
+                           {path, unlisted.path.str().str()}, false,
+                           {"-DMODE=2"}) == 0);
+  CHECK(readFile(listed.path) ==
+        "#if MODE == 1\nint a = 10;\n#elif MODE == 2\nint b = 2;\n#endif\n");
+  CHECK(readFile(unlisted.path) ==
+        "#if MODE == 1\nint a = 1;\n#elif MODE == 2\nint b = 20;\n#endif\n");
 }
 
 TEST_CASE("morph composes sequential passes in original coordinates",
